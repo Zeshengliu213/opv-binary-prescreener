@@ -2,7 +2,5 @@ streamlit>=1.32
 rdkit
 lightgbm
 scikit-learn
-joblib
 numpy
-pandas
 pillow

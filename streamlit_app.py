@@ -50,6 +50,7 @@ PATT_IMINE_AP = Chem.MolFromSmarts("[n;X2;r5,r6]")
 PATT_BTZ = Chem.MolFromSmarts("c1nnnn1")
 PATT_EWG_DCN = Chem.MolFromSmarts("[CX3](=[CX3](C#N)C#N)")
 PATT_FULVENE_DCN = Chem.MolFromSmarts("[#6;r5;!$(*-[CX3]=O)](=[CX3](C#N)C#N)")
+PATT_CORE_KETONE = Chem.MolFromSmarts("[#6;r5](=[OX1])([c])[c]")
 
 _AM15G_EG = np.array([0.70, 0.90, 1.05, 1.15, 1.25, 1.33, 1.40, 1.48, 1.58, 1.70, 1.85, 2.05, 2.35, 2.80], dtype=float)
 _AM15G_JSC = np.array([58.5, 49.6, 44.1, 40.5, 36.8, 34.0, 31.6, 28.9, 25.8, 22.3, 18.2, 13.5, 8.2, 3.4], dtype=float)
@@ -238,7 +239,7 @@ def _fit_qm_delta_surrogate(
     }
 
 
-@st.cache_resource(show_spinner="Initializing v5 Full-Physics (236-D) + Substituent QM Perturbation + Morgan-FP Ensemble (~8 s)...")
+@st.cache_resource(show_spinner="Initializing v5 Pure-Physics (236-D) + Substituent QM Perturbation Ensemble (~6 s)...")
 def load_and_train_v5_models() -> Dict:
     data = np.load(DATA_NPZ, allow_pickle=True)
     phys_cols = [str(c) for c in data["phys_cols"].tolist()]
@@ -268,11 +269,7 @@ def load_and_train_v5_models() -> Dict:
     qm_delta_a = _fit_qm_delta_surrogate(u_a_smis, u_a_fp, u_a_phys, a_col_names, "A_")
 
     X_phys = np.hstack([u_d_phys[d_idx], u_a_phys[a_idx], X_da]).astype(np.float32)
-    svd_d = TruncatedSVD(n_components=16, random_state=42)
-    svd_a = TruncatedSVD(n_components=16, random_state=43)
-    d_svd = svd_d.fit_transform(u_d_fp[d_idx]).astype(np.float32)
-    a_svd = svd_a.fit_transform(u_a_fp[a_idx]).astype(np.float32)
-    X_full = np.hstack([X_phys, d_svd, a_svd]).astype(np.float32)
+    X_full = X_phys
 
     c2i = {c: i for i, c in enumerate(phys_cols)}
     d_tot = X_full.shape[1]
@@ -366,8 +363,6 @@ def load_and_train_v5_models() -> Dict:
         "u_a_fp": u_a_fp,
         "qm_delta_d": qm_delta_d,
         "qm_delta_a": qm_delta_a,
-        "svd_d": svd_d,
-        "svd_a": svd_a,
         "mean_models": mean_models,
         "frontier_models": frontier_models,
     }
@@ -483,11 +478,20 @@ def _featurize_single_cloud_mol(
     )
 
 
-def _compute_3d_acceptor_guard_cloud(a_mol: Chem.Mol, a_lumo: float, a_ip_sol: float) -> Dict:
-    """Detect fulvene motif, terminal [1,5]-bay alkyl blockade, & inner-core 3D out-of-plane steric wedge / halogen lock."""
-    if a_mol.GetRingInfo().NumRings() >= 20:
+def _compute_3d_acceptor_guard_cloud(
+    a_mol: Chem.Mol,
+    a_lumo: float,
+    a_ip_sol: float,
+    a_dip: float = 3.5,
+    a_esp_min: float = -2.0,
+) -> Dict:
+    """Detect fulvene motif, core ketone trap, terminal [1,5]-bay alkyl blockade, & inner-core 3D steric wedge."""
+    n_c_tot = max(1, sum(1 for a in a_mol.GetAtoms() if a.GetAtomicNum() == 6))
+    n_h_tot = sum(a.GetTotalNumHs() for a in a_mol.GetAtoms())
+    is_true_fullerene = a_mol.GetRingInfo().NumRings() >= 20 and len(a_mol.GetSubstructMatches(PATT_CN)) == 0 and (n_h_tot / n_c_tot) < 0.45
+    if is_true_fullerene:
         return {
-            "T_perc": 1.0, "is_fulvene_dcn": False, "is_steric_locked": False,
+            "T_perc": 1.0, "T_trap": 1.0, "n_core_ketone": 0, "is_fulvene_dcn": False, "is_steric_locked": False,
             "has_ap_core": True, "n_inner_core_halogens": 0, "z_core_wedge_A": 0.0,
             "delta_eg_blueshift_eV": 0.0, "a_lumo": a_lumo, "a_ip_sol": a_ip_sol,
         }
@@ -606,8 +610,17 @@ def _compute_3d_acceptor_guard_cloud(a_mol: Chem.Mol, a_lumo: float, a_ip_sol: f
     if len(a_mol.GetSubstructMatches(PATT_CN)) >= 2 and len(rings) >= 7 and not has_ap_core:
         d_eg_blue = float(np.clip(0.035 + 0.052 * min(2, n_inner_halogens), 0.0, 0.25))
 
+    n_core_ketone = int(len(a_mol.GetSubstructMatches(PATT_CORE_KETONE))) if PATT_CORE_KETONE is not None else 0
+    T_trap = 1.0
+    if n_core_ketone >= 1:
+        dip_ex = max(0.0, float(a_dip) - 3.5)
+        esp_ex = max(0.0, (-float(a_esp_min)) - 2.15)
+        T_trap = float(max(0.45, 1.0 / (1.0 + 0.16 * n_core_ketone + 0.045 * dip_ex + 0.25 * esp_ex)))
+
     return {
         "T_perc": T_perc,
+        "T_trap": T_trap,
+        "n_core_ketone": n_core_ketone,
         "is_fulvene_dcn": is_fulvene_dcn,
         "is_steric_locked": T_perc < 0.35,
         "has_ap_core": has_ap_core,
@@ -686,9 +699,7 @@ def _build_full_feature_vector(
         if "SQ_Jsc_AM15G_exact_mAcm2" in c2i:
             phys_vec[c2i["SQ_Jsc_AM15G_exact_mAcm2"]] = float(np.interp(np.clip(eg_sol, 0.50, 3.50), _AM15G_EG, _AM15G_JSC))
 
-    d_svd = state["svd_d"].transform(fd.reshape(1, -1)).astype(np.float32)[0]
-    a_svd = state["svd_a"].transform(fa.reshape(1, -1)).astype(np.float32)[0]
-    X_full = np.concatenate([phys_vec, d_svd, a_svd]).reshape(1, -1).astype(np.float32)
+    X_full = phys_vec.reshape(1, -1).astype(np.float32)
 
     a_lumo_val = float(phys_vec[c2i["A_xtb_LUMO_eV"]]) if "A_xtb_LUMO_eV" in c2i else -9.25
     d_lumo_val = float(phys_vec[c2i["D_xtb_LUMO_eV"]]) if "D_xtb_LUMO_eV" in c2i else -8.15
@@ -696,7 +707,9 @@ def _build_full_feature_vector(
     d_homo_val = float(phys_vec[c2i["D_xtb_HOMO_eV"]]) if "D_xtb_HOMO_eV" in c2i else -9.80
     a_ip_val = float(phys_vec[c2i["A_xtb_IP_solid_eV"]]) if "A_xtb_IP_solid_eV" in c2i else (-a_homo_val + 0.26)
     d_ip_val = float(phys_vec[c2i["D_xtb_IP_solid_eV"]]) if "D_xtb_IP_solid_eV" in c2i else (-d_homo_val + 0.45)
-    guard = _compute_3d_acceptor_guard_cloud(a_mol, a_lumo_val, a_ip_val)
+    a_dip_val = float(phys_vec[c2i["A_boltz_dipole_D"]]) if "A_boltz_dipole_D" in c2i else 3.5
+    a_esp_min_val = float(phys_vec[c2i["A_esp_min_eV"]]) if "A_esp_min_eV" in c2i else -2.0
+    guard = _compute_3d_acceptor_guard_cloud(a_mol, a_lumo_val, a_ip_val, a_dip=a_dip_val, a_esp_min=a_esp_min_val)
 
     diag = {
         "d_sim": d_sim, "d_near": d_near, "d_src": d_src,
@@ -744,7 +757,7 @@ st.title("☀️ OPV Binary Solar Cell Prescreener (`v5` Full Physics + Stark-Ma
 st.markdown(
     "Upload **Donor / Acceptor chemical structure images (`.png` / `.jpg`)** or enter SMILES to predict "
     "`PCE`, `Voc`, `Jsc`, `FF`, applicability domain, and full-sidechain morphology diagnostics using our "
-    "**236-D `v5` Quantum + Stark-Marcus FF + Morphology Physics + 32-D Morgan-SVD** ensemble trained on **1,944** clean binary NFA devices."
+    "**236-D `v5` Pure-Physics (Quantum + Stark-Marcus FF + Morphology, zero Morgan-FP leakage)** ensemble trained on **1,944** clean binary NFA devices."
 )
 
 top_c1, top_c2 = st.columns([2, 1])
@@ -813,8 +826,10 @@ if st.button("🚀 Predict Binary OPV Performance", type="primary", use_containe
         voc = float(mean_p["Voc_V"])
         guard = diag["guard"]
         a_lumo = diag["A_LUMO"]
-        if a_lumo < -9.52:
-            voc += 0.58 * (a_lumo - (-9.52))
+        is_multiarm_dimer = bool(len(a_mol.GetSubstructMatches(PATT_CN)) >= 6 and a_mol.GetRingInfo().NumRings() >= 18)
+        lumo_p01 = -9.68 if is_multiarm_dimer else -9.52
+        if a_lumo < lumo_p01:
+            voc += 0.58 * (a_lumo - lumo_p01)
         elif a_lumo > -8.82:
             voc += 0.42 * min(0.38, a_lumo - (-8.82))
         if guard["is_fulvene_dcn"]:
@@ -862,10 +877,11 @@ if st.button("🚀 Predict Binary OPV Performance", type="primary", use_containe
         ff_q = float(np.clip(ff_q + delta_ff_core, 0.25, 0.86))
         voc = float(np.clip(voc, 0.20, 1.40))
 
-        # 4. Total Exciton Dissociation & 3D Percolation Gate
+        # 4. Total Exciton Dissociation, Core-Ketone Trap & 3D Percolation Gate
         lumo_drive = diag["D_LUMO"] - a_lumo
         T_drive = float(max(0.04, 1.0 / (1.0 + math.exp(-20.0 * (lumo_drive - 0.02))))) if lumo_drive < 0.12 else 1.0
-        T_tot = float(guard["T_perc"]) * T_drive * T_hole
+        T_trap = float(guard.get("T_trap", 1.0))
+        T_tot = float(guard["T_perc"]) * T_drive * T_hole * T_trap
         if T_tot < 0.96:
             jsc_m *= T_tot
             jsc_q *= T_tot
@@ -898,6 +914,8 @@ if st.button("🚀 Predict Binary OPV Performance", type="primary", use_containe
             st.warning("⚠️ **3D Terminal Steric Percolation Alert**: Intramolecular alkyl steric burial around terminal `=C(CN)2` acceptor groups blocks 3D electron transport percolation (`T_perc` = " + f"{guard['T_perc']:.3f}).")
         if T_hole < 0.85:
             st.warning(f"⚠️ **Channel-II Hole-Transfer Quenching / Core Steric Wedge Alert**: Central core out-of-plane wedge (`z_oop = {z_wedge:.2f} Å`) + low solid-state hole-transfer driving force (`ΔIP = {dE_HT:.3f} eV`) quenches acceptor exciton dissociation (`T_hole = {T_hole:.3f}`).")
+        if T_trap < 0.90:
+            st.warning(f"⚠️ **Core Ketone Electron-Trap / Dipolar Disorder Alert**: Fused central-core ketone (`C=O`, count = {guard.get('n_core_ketone', 0)}) introduces localized $n\\text{{-}}\\pi^*$ recombination & strong dipolar disorder (`T_trap = {T_trap:.3f}`).")
 
         st.success(f"### Predicted Efficiency Tier: **{efficiency_tier(pce)}**")
         m1, m2, m3, m4, m5 = st.columns(5)

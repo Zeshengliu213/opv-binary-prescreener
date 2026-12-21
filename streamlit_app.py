@@ -46,6 +46,7 @@ DECIMER_UPLOAD_URL = "https://api.naturalproducts.net/latest/ocsr/process-upload
 PATT_CN = Chem.MolFromSmarts("C#N")
 PATT_CARB = Chem.MolFromSmarts("[CX3]=[OX1]")
 PATT_BT = Chem.MolFromSmarts("c1nsnc1")
+PATT_IMINE_AP = Chem.MolFromSmarts("[n;X2;r5,r6]")
 PATT_BTZ = Chem.MolFromSmarts("c1nnnn1")
 PATT_EWG_DCN = Chem.MolFromSmarts("[CX3](=[CX3](C#N)C#N)")
 PATT_FULVENE_DCN = Chem.MolFromSmarts("[#6;r5;!$(*-[CX3]=O)](=[CX3](C#N)C#N)")
@@ -482,12 +483,17 @@ def _featurize_single_cloud_mol(
     )
 
 
-def _compute_3d_acceptor_guard_cloud(a_mol: Chem.Mol, a_lumo: float) -> Dict:
-    """Detect carbonyl-free 6,6-dicyanofulvene motif & intramolecular 3D [1,5]-bay alkyl steric blockade."""
+def _compute_3d_acceptor_guard_cloud(a_mol: Chem.Mol, a_lumo: float, a_ip_sol: float) -> Dict:
+    """Detect fulvene motif, terminal [1,5]-bay alkyl blockade, & inner-core 3D out-of-plane steric wedge / halogen lock."""
     if a_mol.GetRingInfo().NumRings() >= 20:
-        return {"T_perc": 1.0, "is_fulvene_dcn": False, "is_steric_locked": False}
+        return {
+            "T_perc": 1.0, "is_fulvene_dcn": False, "is_steric_locked": False,
+            "has_ap_core": True, "n_inner_core_halogens": 0, "z_core_wedge_A": 0.0,
+            "delta_eg_blueshift_eV": 0.0, "a_lumo": a_lumo, "a_ip_sol": a_ip_sol,
+        }
     n_cb = len(a_mol.GetSubstructMatches(PATT_CARB))
     is_fulvene_dcn = bool(PATT_FULVENE_DCN is not None and a_mol.HasSubstructMatch(PATT_FULVENE_DCN) and n_cb == 0)
+    has_ap_core = bool(PATT_IMINE_AP is not None and a_mol.HasSubstructMatch(PATT_IMINE_AP))
 
     ewg2d = [mt[0] for mt in a_mol.GetSubstructMatches(PATT_EWG_DCN)] if PATT_EWG_DCN else []
     alk_roots = [
@@ -498,35 +504,119 @@ def _compute_3d_acceptor_guard_cloud(a_mol: Chem.Mol, a_lumo: float) -> Dict:
     ]
     min_topo = int(min((Chem.GetDistanceMatrix(a_mol)[i, j] for i in ewg2d for j in alk_roots), default=99))
     T_perc = 1.0
-    if ewg2d and alk_roots and min_topo <= 5:
+
+    # Inner doubly-fused core ring analysis (n_fused_nbs >= 2)
+    ri = a_mol.GetRingInfo()
+    rings = [set(r) for r in ri.AtomRings()]
+    n_inner_halogens = 0
+    has_ortho_bulky = False
+    if len(rings) >= 5:
+        inner_atoms = set()
+        for r_idx, r_set in enumerate(rings):
+            if sum(1 for k, other in enumerate(rings) if k != r_idx and len(r_set & other) >= 2) < 2:
+                continue
+            inner_atoms.update(r_set)
+            exo_b = []
+            for a_i in r_set:
+                at = a_mol.GetAtomWithIdx(a_i)
+                if at.GetAtomicNum() == 6:
+                    for nb in at.GetNeighbors():
+                        if not nb.IsInRing() and nb.GetAtomicNum() in (6, 8, 14, 16) and len(nb.GetNeighbors()) >= 2:
+                            exo_b.append((a_i, nb.GetIdx()))
+            for i1 in range(len(exo_b)):
+                for i2 in range(i1 + 1, len(exo_b)):
+                    if a_mol.GetBondBetweenAtoms(exo_b[i1][0], exo_b[i2][0]) is not None:
+                        has_ortho_bulky = True
+        for a_i in inner_atoms:
+            at = a_mol.GetAtomWithIdx(a_i)
+            if at.GetAtomicNum() == 6:
+                for nb in at.GetNeighbors():
+                    if not nb.IsInRing() and nb.GetAtomicNum() in (9, 17):
+                        n_inner_halogens += 1
+
+    z_core_wedge_A = 0.0
+    if (ewg2d and alk_roots and min_topo <= 5) or has_ortho_bulky:
         try:
             m3 = Chem.AddHs(Chem.Mol(a_mol))
             params = AllChem.ETKDGv3()
             params.randomSeed = 42
             params.maxIterations = 120
             cid = AllChem.EmbedMolecule(m3, params)
+            if cid < 0:
+                params.useRandomCoords = True
+                cid = AllChem.EmbedMolecule(m3, params)
             if cid >= 0:
-                AllChem.MMFFOptimizeMolecule(m3, confId=cid, maxIters=50)
+                AllChem.MMFFOptimizeMolecule(m3, confId=cid, maxIters=80)
                 pos = np.array(m3.GetConformer(cid).GetPositions(), dtype=float)
-                ewg3d = {idx for mt in m3.GetSubstructMatches(PATT_EWG_DCN) for idx in mt}
-                alk_c = [
-                    a.GetIdx() for a in m3.GetAtoms()
-                    if not a.IsInRing() and a.GetAtomicNum() == 6 and a.GetHybridization() == Chem.HybridizationType.SP3
-                ]
-                alk_all = [
-                    a.GetIdx() for a in m3.GetAtoms()
-                    if a.GetIdx() in alk_c or (a.GetAtomicNum() == 1 and a.GetNeighbors()[0].GetIdx() in alk_c)
-                ]
-                if ewg3d and alk_c:
-                    d_min_A = float(min(np.linalg.norm(pos[i] - pos[j]) for i in ewg3d for j in alk_c))
-                    n_alk_45 = int(sum(1 for j in alk_all if min(np.linalg.norm(pos[i] - pos[j]) for i in ewg3d) < 4.5))
-                    if (min_topo <= 4 and d_min_A < 3.48) or (d_min_A < 3.28 and n_alk_45 >= 27):
-                        clash = max(0.0, 3.48 - d_min_A)
-                        bur = max(0.0, float(n_alk_45) - 24.0)
-                        T_perc = float(max(0.026, 1.0 / (1.0 + math.exp(13.5 * (clash - 0.14) + 0.40 * bur))))
+                if ewg2d and alk_roots and min_topo <= 5:
+                    ewg3d = {idx for mt in m3.GetSubstructMatches(PATT_EWG_DCN) for idx in mt}
+                    alk_c = [
+                        a.GetIdx() for a in m3.GetAtoms()
+                        if not a.IsInRing() and a.GetAtomicNum() == 6 and a.GetHybridization() == Chem.HybridizationType.SP3
+                    ]
+                    alk_all = [
+                        a.GetIdx() for a in m3.GetAtoms()
+                        if a.GetIdx() in alk_c or (a.GetAtomicNum() == 1 and a.GetNeighbors()[0].GetIdx() in alk_c)
+                    ]
+                    if ewg3d and alk_c:
+                        d_min_A = float(min(np.linalg.norm(pos[i] - pos[j]) for i in ewg3d for j in alk_c))
+                        n_alk_45 = int(sum(1 for j in alk_all if min(np.linalg.norm(pos[i] - pos[j]) for i in ewg3d) < 4.5))
+                        if (min_topo <= 4 and d_min_A < 3.48) or (d_min_A < 3.28 and n_alk_45 >= 27):
+                            clash = max(0.0, 3.48 - d_min_A)
+                            bur = max(0.0, float(n_alk_45) - 24.0)
+                            T_perc = float(max(0.026, 1.0 / (1.0 + math.exp(13.5 * (clash - 0.14) + 0.40 * bur))))
+                if has_ortho_bulky:
+                    # Measure out-of-plane wedge protrusion directly against the local inner fused core ring plane!
+                    ri3 = m3.GetRingInfo()
+                    rings3 = [set(r) for r in ri3.AtomRings()]
+                    for r_idx, r_set in enumerate(rings3):
+                        if sum(1 for k, other in enumerate(rings3) if k != r_idx and len(r_set & other) >= 2) < 2:
+                            continue
+                        exo3 = []
+                        for a_i in r_set:
+                            at = m3.GetAtomWithIdx(a_i)
+                            if at.GetAtomicNum() == 6:
+                                for nb in at.GetNeighbors():
+                                    if not nb.IsInRing() and nb.GetAtomicNum() in (6, 8, 14, 16) and sum(1 for x in nb.GetNeighbors()) >= 2:
+                                        exo3.append((a_i, nb.GetIdx()))
+                        w_atoms = set()
+                        for i1 in range(len(exo3)):
+                            for i2 in range(i1 + 1, len(exo3)):
+                                if m3.GetBondBetweenAtoms(exo3[i1][0], exo3[i2][0]) is not None:
+                                    for r_root in (exo3[i1][1], exo3[i2][1]):
+                                        w_atoms.add(r_root)
+                                        for nb2 in m3.GetAtomWithIdx(r_root).GetNeighbors():
+                                            if not nb2.IsInRing():
+                                                w_atoms.add(nb2.GetIdx())
+                                                for nb3 in nb2.GetNeighbors():
+                                                    if not nb3.IsInRing():
+                                                        w_atoms.add(nb3.GetIdx())
+                        if w_atoms:
+                            r_list = sorted(r_set)
+                            c_inner = np.mean(pos[r_list], axis=0)
+                            _, _, vh = np.linalg.svd(pos[r_list] - c_inner, full_matrices=False)
+                            n_pi_local = vh[2]
+                            z_local = float(max(abs(np.dot(pos[idx] - c_inner, n_pi_local)) for idx in w_atoms))
+                            z_core_wedge_A = max(z_core_wedge_A, z_local)
         except Exception:
-            pass
-    return {"T_perc": T_perc, "is_fulvene_dcn": is_fulvene_dcn, "is_steric_locked": T_perc < 0.35, "a_lumo": a_lumo}
+            if has_ortho_bulky:
+                z_core_wedge_A = 2.20
+
+    d_eg_blue = 0.0
+    if len(a_mol.GetSubstructMatches(PATT_CN)) >= 2 and len(rings) >= 7 and not has_ap_core:
+        d_eg_blue = float(np.clip(0.035 + 0.052 * min(2, n_inner_halogens), 0.0, 0.25))
+
+    return {
+        "T_perc": T_perc,
+        "is_fulvene_dcn": is_fulvene_dcn,
+        "is_steric_locked": T_perc < 0.35,
+        "has_ap_core": has_ap_core,
+        "n_inner_core_halogens": n_inner_halogens,
+        "z_core_wedge_A": z_core_wedge_A,
+        "delta_eg_blueshift_eV": d_eg_blue,
+        "a_lumo": a_lumo,
+        "a_ip_sol": a_ip_sol,
+    }
 
 
 def _build_full_feature_vector(
@@ -602,7 +692,11 @@ def _build_full_feature_vector(
 
     a_lumo_val = float(phys_vec[c2i["A_xtb_LUMO_eV"]]) if "A_xtb_LUMO_eV" in c2i else -9.25
     d_lumo_val = float(phys_vec[c2i["D_xtb_LUMO_eV"]]) if "D_xtb_LUMO_eV" in c2i else -8.15
-    guard = _compute_3d_acceptor_guard_cloud(a_mol, a_lumo_val)
+    a_homo_val = float(phys_vec[c2i["A_xtb_HOMO_eV"]]) if "A_xtb_HOMO_eV" in c2i else -10.35
+    d_homo_val = float(phys_vec[c2i["D_xtb_HOMO_eV"]]) if "D_xtb_HOMO_eV" in c2i else -9.80
+    a_ip_val = float(phys_vec[c2i["A_xtb_IP_solid_eV"]]) if "A_xtb_IP_solid_eV" in c2i else (-a_homo_val + 0.26)
+    d_ip_val = float(phys_vec[c2i["D_xtb_IP_solid_eV"]]) if "D_xtb_IP_solid_eV" in c2i else (-d_homo_val + 0.45)
+    guard = _compute_3d_acceptor_guard_cloud(a_mol, a_lumo_val, a_ip_val)
 
     diag = {
         "d_sim": d_sim, "d_near": d_near, "d_src": d_src,
@@ -611,7 +705,9 @@ def _build_full_feature_vector(
         "a_lumo_delta": a_lumo_delta,
         "guard": guard,
         "D_LUMO": d_lumo_val,
-        "D_HOMO": float(phys_vec[c2i["D_xtb_HOMO_eV"]]) if "D_xtb_HOMO_eV" in c2i else np.nan,
+        "D_HOMO": d_homo_val,
+        "D_IP_sol": d_ip_val,
+        "A_IP_sol": a_ip_val,
         "A_LUMO": a_lumo_val,
         "A_Qzz": float(phys_vec[c2i["A_Q_zz_au"]]) if "A_Q_zz_au" in c2i else np.nan,
         "A_MPI": float(phys_vec[c2i["A_esp_mpi_eV"]]) if "A_esp_mpi_eV" in c2i else np.nan,
@@ -660,9 +756,9 @@ with top_c2:
     regime = st.selectbox(
         "Device Process Regime:",
         [
-            "Modern 2024–2026 SAM/LBL Frontier (Recommended)",
-            "Historical Literature Mean (2016–2025)",
-            "As-Cast / Conservative",
+            "Standard Thermal-Annealing Screening (Unbiased 80–110°C TA)",
+            "Modern 2024–2026 SAM/LBL Champion Frontier",
+            "As-Cast / Unannealed Conservative",
         ],
     )
 
@@ -715,10 +811,6 @@ if st.button("🚀 Predict Binary OPV Performance", type="primary", use_containe
             mean_p[tname] = 0.58 * float(m_lgb.predict(X_vec)[0]) + 0.42 * float(m_et.predict(X_vec)[0])
 
         voc = float(mean_p["Voc_V"])
-        # Smooth intra-leaf linear substituent FMO Voc response (~0.42 V/eV beyond tree discretization)
-        if not diag["a_exact"] and abs(diag["a_lumo_delta"]) > 0.015:
-            voc += 0.36 * diag["a_lumo_delta"]
-
         guard = diag["guard"]
         a_lumo = diag["A_LUMO"]
         if a_lumo < -9.52:
@@ -728,7 +820,6 @@ if st.button("🚀 Predict Binary OPV Performance", type="primary", use_containe
         if guard["is_fulvene_dcn"]:
             voc -= 0.075
 
-        voc = float(np.clip(voc, 0.20, 1.40))
         jsc_m = float(np.clip(mean_p["Jsc_mAcm2"], 2.0, 34.0))
         ff_m = float(np.clip(mean_p["FF_unitless"], 0.25, 0.87))
 
@@ -737,26 +828,63 @@ if st.button("🚀 Predict Binary OPV Performance", type="primary", use_containe
         ff_q = max(ff_m, 0.30 * ff_m + 0.70 * float(state["frontier_models"]["FF_unitless"].predict(X_vec)[0]))
         pce_q_dir = max(voc * jsc_m * ff_m, 0.30 * mean_p["PCE_pct"] + 0.70 * float(state["frontier_models"]["PCE_pct"].predict(X_vec)[0]))
 
-        # Apply 3D steric-percolation & Type-II driving-force gate
+        # 1. Optical blue-shift photon-flux ratio R_opt for A-D-A acceptors lacking internal A' ICT heterocycle
+        d_eg_blue = float(guard.get("delta_eg_blueshift_eV", 0.0))
+        R_opt = 1.0
+        if d_eg_blue > 0.005:
+            j0 = float(np.interp(1.36, _AM15G_EG, _AM15G_JSC))
+            j1 = float(np.interp(min(2.20, 1.36 + d_eg_blue), _AM15G_EG, _AM15G_JSC))
+            R_opt = float(np.clip(j1 / max(1.0, j0), 0.72, 1.0))
+            jsc_m *= R_opt
+            jsc_q *= R_opt
+
+        # 2. Symmetric Channel-II Marcus Hole-Transfer & Inner-Core Out-of-Plane Wedge Gate (`T_hole`)
+        dE_HT = float(diag["A_IP_sol"] - diag["D_IP_sol"])
+        z_wedge = float(guard.get("z_core_wedge_A", 0.0))
+        T_hole = 1.0
+        if z_wedge > 1.72:
+            dz_oop = z_wedge - 1.72
+            t_ch2 = 1.0 / (1.0 + math.exp(6.5 * (dz_oop - 0.28) + 14.0 * (0.24 - dE_HT)))
+            T_hole = float(0.165 + 0.835 * t_ch2)
+        elif dE_HT < 0.06:
+            T_hole = float(max(0.06, 1.0 / (1.0 + math.exp(-22.0 * dE_HT))))
+
+        # 3. Planar Inner-Core Halogen Conformational Lock vs Marginal dE_HT FF Physics
+        n_core_hal = int(guard.get("n_inner_core_halogens", 0))
+        delta_ff_core = 0.0
+        if z_wedge <= 1.20:
+            if n_core_hal >= 1 and dE_HT >= 0.24:
+                delta_ff_core = 0.021 * min(2, n_core_hal)
+                voc += 0.012 * min(2, n_core_hal)
+            elif not bool(guard.get("has_ap_core", True)) and 0.06 <= dE_HT < 0.24:
+                delta_ff_core = -0.35 * (0.24 - dE_HT)
+        ff_m = float(np.clip(ff_m + delta_ff_core, 0.25, 0.85))
+        ff_q = float(np.clip(ff_q + delta_ff_core, 0.25, 0.86))
+        voc = float(np.clip(voc, 0.20, 1.40))
+
+        # 4. Total Exciton Dissociation & 3D Percolation Gate
         lumo_drive = diag["D_LUMO"] - a_lumo
         T_drive = float(max(0.04, 1.0 / (1.0 + math.exp(-20.0 * (lumo_drive - 0.02))))) if lumo_drive < 0.12 else 1.0
-        T_tot = float(guard["T_perc"]) * T_drive
+        T_tot = float(guard["T_perc"]) * T_drive * T_hole
         if T_tot < 0.96:
             jsc_m *= T_tot
             jsc_q *= T_tot
-            ff_m = 0.305 + (ff_m - 0.305) * (T_tot ** 0.55)
-            ff_q = 0.305 + (ff_q - 0.305) * (T_tot ** 0.55)
-            voc = max(0.20, voc + 0.006 * math.log(max(0.02, T_tot)))
+            ff_floor = 0.48 if (float(guard["T_perc"]) >= 0.85 and T_hole < 0.50) else 0.305
+            ff_m = ff_floor + (ff_m - ff_floor) * (T_tot ** 0.45)
+            ff_q = ff_floor + (ff_q - ff_floor) * (T_tot ** 0.45)
+            if float(guard["T_perc"]) < 0.85:
+                voc = max(0.20, voc + 0.006 * math.log(max(0.02, float(guard["T_perc"]))))
 
-        pce_m = (voc * jsc_m * ff_m) if (T_tot < 0.92 or guard["is_fulvene_dcn"] or abs(diag["a_lumo_delta"]) > 0.04) else (0.50 * mean_p["PCE_pct"] + 0.50 * (voc * jsc_m * ff_m))
-        pce_q = (voc * jsc_q * ff_q) if (T_tot < 0.92 or guard["is_fulvene_dcn"] or abs(diag["a_lumo_delta"]) > 0.04) else (0.45 * pce_q_dir + 0.55 * (voc * jsc_q * ff_q))
+        use_coupled = (T_tot < 0.95 or R_opt < 0.99 or abs(delta_ff_core) > 0.005 or guard["is_fulvene_dcn"])
+        pce_m = (voc * jsc_m * ff_m) if use_coupled else (0.50 * mean_p["PCE_pct"] + 0.50 * (voc * jsc_m * ff_m))
+        pce_q = (voc * jsc_q * ff_q) if use_coupled else (0.45 * pce_q_dir + 0.55 * (voc * jsc_q * ff_q))
 
         if regime.startswith("Modern"):
             pce, jsc, ff = pce_q, jsc_q, ff_q
             unc = 1.0
-        elif regime.startswith("Historical"):
+        elif regime.startswith("Standard"):
             pce, jsc, ff = pce_m, jsc_m, ff_m
-            unc = 1.7
+            unc = 1.4
         else:
             voc_ac = max(0.20, voc - 0.035)
             jsc, ff = jsc_m * (0.82 if T_tot >= 0.5 else 0.92), ff_m * (0.83 if T_tot >= 0.5 else 0.95)
@@ -767,7 +895,9 @@ if st.button("🚀 Predict Binary OPV Performance", type="primary", use_containe
         lo, hi = max(0.0, pce - unc), min(22.5, pce + unc)
 
         if guard["is_steric_locked"]:
-            st.warning("⚠️ **3D Steric Percolation Alert**: Intramolecular alkyl steric burial around terminal `=C(CN)2` acceptor groups blocks 3D electron transport percolation (`T_perc` = " + f"{guard['T_perc']:.3f}).")
+            st.warning("⚠️ **3D Terminal Steric Percolation Alert**: Intramolecular alkyl steric burial around terminal `=C(CN)2` acceptor groups blocks 3D electron transport percolation (`T_perc` = " + f"{guard['T_perc']:.3f}).")
+        if T_hole < 0.85:
+            st.warning(f"⚠️ **Channel-II Hole-Transfer Quenching / Core Steric Wedge Alert**: Central core out-of-plane wedge (`z_oop = {z_wedge:.2f} Å`) + low solid-state hole-transfer driving force (`ΔIP = {dE_HT:.3f} eV`) quenches acceptor exciton dissociation (`T_hole = {T_hole:.3f}`).")
 
         st.success(f"### Predicted Efficiency Tier: **{efficiency_tier(pce)}**")
         m1, m2, m3, m4, m5 = st.columns(5)

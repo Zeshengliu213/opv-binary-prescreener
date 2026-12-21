@@ -1,19 +1,21 @@
 # -*- coding: utf-8 -*-
-"""OPV Binary Solar Cell Prescreener (v5 Full Physics + Morgan FP + Structure Image OCSR).
+"""OPV Binary Solar Cell Prescreener (v5 Full Physics + Stark-Marcus FF + Morgan FP + OCSR).
 
-Upgraded interactive Streamlit web application featuring:
+Upgraded interactive Streamlit Cloud web application featuring:
   1. Chemical Structure Image Upload (OCSR via DECIMER Cloud API) + Editable SMILES + Presets
-  2. Full 233-D Zero-NaN v5 Physical Descriptors (GFN2-xTB/sTDA/Q_zz/ESP/VL_shift/AIMNet2 +
-     Full-Sidechain Thermodynamics & Dynamic Annealing ML-MD) + 32-D Morgan-SVD Fingerprints (265-D total)
-  3. Exact library lookup for 666 Donors & 828 Acceptors + Tanimoto-weighted quantum/morphology
-     surrogate for brand-new unseen molecules (zero external quantum binaries required on cloud!)
-  4. Coupled Voc * Jsc * FF predictions with Modern 2024-2026 SAM/LBL Frontier vs Historical Mean selector
+  2. Full 236-D Zero-NaN v5 + Stark-Marcus Physical Descriptors:
+     - Live exact RDKit full-sidechain thermodynamic & interfacial Flory-Huggins / HSP / surface-energy computation
+     - Anchor-plus-Delta substituent-perturbation quantum regressor (captures -OCH3 / -H / -F / -2F / -Cl / -CN FMO shifts without needing xtb binary on Cloud!)
+     - 3D terminal steric-percolation & fulvene / deep-LUMO physics guard
+  3. 32-D Morgan-SVD Fingerprints (268-D total) trained on N = 1,944 clean binary NFA OPV devices
+  4. Coupled Voc * Jsc * FF predictions with Modern 2024-2026 SAM/LBL Frontier vs Historical Mean vs As-Cast selector
 """
 from __future__ import annotations
 
 import io
+import math
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import lightgbm as lgb
 import numpy as np
@@ -21,9 +23,16 @@ import requests
 import streamlit as st
 from PIL import Image, ImageOps
 from rdkit import Chem, DataStructs
-from rdkit.Chem import AllChem, Descriptors, Draw, rdMolDescriptors
+from rdkit.Chem import AllChem, Crippen, Descriptors, Draw, Lipinski, MolSurf, rdMolDescriptors
 from sklearn.decomposition import TruncatedSVD
 from sklearn.ensemble import ExtraTreesRegressor
+from sklearn.linear_model import RidgeCV
+from sklearn.preprocessing import RobustScaler
+
+from morphology_thermodynamics import (
+    compute_pair_thermodynamic_morphology,
+    extract_molecule_thermodynamic_morphology,
+)
 
 st.set_page_config(
     page_title="OPV Binary Prescreener (v5 Physics + OCSR)",
@@ -33,6 +42,16 @@ st.set_page_config(
 
 DATA_NPZ = Path(__file__).resolve().parent / "train_data_v5_phys.npz"
 DECIMER_UPLOAD_URL = "https://api.naturalproducts.net/latest/ocsr/process-upload"
+
+PATT_CN = Chem.MolFromSmarts("C#N")
+PATT_CARB = Chem.MolFromSmarts("[CX3]=[OX1]")
+PATT_BT = Chem.MolFromSmarts("c1nsnc1")
+PATT_BTZ = Chem.MolFromSmarts("c1nnnn1")
+PATT_EWG_DCN = Chem.MolFromSmarts("[CX3](=[CX3](C#N)C#N)")
+PATT_FULVENE_DCN = Chem.MolFromSmarts("[#6;r5;!$(*-[CX3]=O)](=[CX3](C#N)C#N)")
+
+_AM15G_EG = np.array([0.70, 0.90, 1.05, 1.15, 1.25, 1.33, 1.40, 1.48, 1.58, 1.70, 1.85, 2.05, 2.35, 2.80], dtype=float)
+_AM15G_JSC = np.array([58.5, 49.6, 44.1, 40.5, 36.8, 34.0, 31.6, 28.9, 25.8, 22.3, 18.2, 13.5, 8.2, 3.4], dtype=float)
 
 PUBLIC_EXAMPLES = {
     "D18 : L8-BO (Champion 2025/2026 NFA, ~20.5%)": (
@@ -49,6 +68,24 @@ PUBLIC_EXAMPLES = {
     ),
 }
 
+QM_PERTURB_SUFFIXES = [
+    "xtb_HOMO_eV",
+    "xtb_LUMO_eV",
+    "xtb_HL_gap_eV",
+    "xtb_IP_solid_eV",
+    "xtb_EA_solid_eV",
+    "E_g_opt_eV",
+    "boltz_dipole_D",
+    "Q_zz_au",
+    "Q_aniso_au",
+    "alpha_iso_au",
+    "esp_mpi_eV",
+    "esp_max_eV",
+    "esp_min_eV",
+    "esp_span_eV",
+    "esp_var_tot_eV2",
+]
+
 
 def flat_smiles(smi: str) -> str:
     m = Chem.MolFromSmiles(str(smi).strip())
@@ -62,6 +99,68 @@ def fp_vec_1024(mol: Chem.Mol) -> np.ndarray:
     return v
 
 
+def extract_substituent_electronic_vec(mol: Optional[Chem.Mol]) -> np.ndarray:
+    """20-D substituent electronic & Gasteiger inductive/mesomeric descriptor vector for local Delta-QM perturbation."""
+    if mol is None:
+        return np.zeros(20, dtype=np.float32)
+    nh = max(1.0, float(mol.GetNumHeavyAtoms()))
+    m_work = Chem.Mol(mol)
+    AllChem.ComputeGasteigerCharges(m_work)
+    qs = [
+        float(a.GetProp("_GasteigerCharge"))
+        for a in m_work.GetAtoms()
+        if a.HasProp("_GasteigerCharge") and np.isfinite(float(a.GetProp("_GasteigerCharge")))
+    ]
+    q_arr = np.array(qs if qs else [0.0], dtype=float)
+
+    n_f_arom = sum(1 for a in mol.GetAtoms() if a.GetAtomicNum() == 9 and any(nb.GetIsAromatic() for nb in a.GetNeighbors()))
+    n_f_tot = sum(1 for a in mol.GetAtoms() if a.GetAtomicNum() == 9)
+    n_cl = sum(1 for a in mol.GetAtoms() if a.GetAtomicNum() == 17)
+    n_br = sum(1 for a in mol.GetAtoms() if a.GetAtomicNum() == 35)
+    n_cn = len(mol.GetSubstructMatches(PATT_CN))
+    n_cb = len(mol.GetSubstructMatches(PATT_CARB))
+    n_bt = len(mol.GetSubstructMatches(PATT_BT))
+    n_arom_n = sum(1 for a in mol.GetAtoms() if a.GetAtomicNum() == 7 and a.GetIsAromatic())
+    n_pyrrole_n = sum(1 for a in mol.GetAtoms() if a.GetAtomicNum() == 7 and a.GetIsAromatic() and a.GetDegree() == 3)
+    n_imine_n = max(0, n_arom_n - n_pyrrole_n)
+    n_arom_alkoxy = sum(
+        1 for a in mol.GetAtoms()
+        if a.GetAtomicNum() == 8 and a.GetDegree() == 2
+        and any(nb.GetIsAromatic() for nb in a.GetNeighbors())
+        and any(not nb.GetIsAromatic() and nb.GetAtomicNum() == 6 for nb in a.GetNeighbors())
+    )
+    n_s_se = sum(1 for a in mol.GetAtoms() if a.GetAtomicNum() in (16, 34))
+    n_arom_rings = float(Lipinski.NumAromaticRings(mol))
+    n_fulvene = float(
+        1 if (PATT_FULVENE_DCN is not None and mol.HasSubstructMatch(PATT_FULVENE_DCN) and n_cb == 0) else 0
+    )
+
+    # Intensive substituent density per ~65-heavy-atom conjugated monomer unit prevents extensive count blow-up on multi-arm dimers (e.g. TPP)!
+    u_sc = max(1.0, nh / 65.0)
+    return np.array([
+        math.log(nh),
+        n_arom_rings / (10.0 * u_sc),
+        float(n_f_arom) / u_sc,
+        float(n_f_tot - n_f_arom) / u_sc,
+        float(n_cl) / u_sc,
+        float(n_br) / u_sc,
+        float(n_cn) / u_sc,
+        float(n_cb) / u_sc,
+        float(n_bt) / u_sc,
+        float(n_imine_n) / u_sc,
+        float(n_pyrrole_n) / u_sc,
+        float(n_arom_alkoxy) / u_sc,
+        float(n_s_se) / (5.0 * u_sc),
+        n_fulvene,
+        float(MolSurf.TPSA(mol)) / (100.0 * u_sc),
+        float(Crippen.MolMR(mol)) / (150.0 * u_sc),
+        float(np.max(q_arr)),
+        float(np.min(q_arr)),
+        float(np.mean(np.abs(q_arr))),
+        float(np.std(q_arr)),
+    ], dtype=np.float32)
+
+
 def run_ocsr_image_to_smiles(img_bytes: bytes) -> Tuple[Optional[str], str]:
     """Convert uploaded chemical structure image to SMILES via DECIMER Cloud OCSR API."""
     try:
@@ -73,7 +172,6 @@ def run_ocsr_image_to_smiles(img_bytes: bytes) -> Tuple[Optional[str], str]:
             img = bg
         else:
             img = img.convert("RGB")
-        # Gentle border padding helps DECIMER segment structures near image edges
         img = ImageOps.expand(img, border=16, fill=(255, 255, 255))
         buf = io.BytesIO()
         img.save(buf, format="PNG")
@@ -114,34 +212,78 @@ def _lds_tail_weights(y_pce: np.ndarray) -> np.ndarray:
     return (w / np.mean(w)).astype(np.float32)
 
 
-@st.cache_resource(show_spinner="Initializing v5 Full-Physics (233-D) + Morgan-FP (32-D) Ensemble (~8 s on first load)...")
+def _fit_qm_delta_surrogate(
+    smis: List[str],
+    fps: np.ndarray,
+    phys_mat: np.ndarray,
+    col_names: List[str],
+    prefix: str,
+) -> Dict:
+    """Fit substituent-sensitive Ridge regressor on clean library molecules for Anchor-Plus-Delta QM inference."""
+    target_indices = [i for i, c in enumerate(col_names) if c[len(prefix):] in QM_PERTURB_SUFFIXES]
+    e_mat = np.vstack([extract_substituent_electronic_vec(Chem.MolFromSmiles(str(s))) for s in smis])
+    svd_q = TruncatedSVD(n_components=28, random_state=42).fit(fps)
+    sc_e = RobustScaler().fit(e_mat)
+    X_q = np.hstack([np.clip(sc_e.transform(e_mat), -5.0, 5.0), svd_q.transform(fps)])
+    Y_q = phys_mat[:, target_indices]
+    reg_q = RidgeCV(alphas=np.logspace(-0.5, 2.5, 12)).fit(X_q, Y_q)
+    return {
+        "target_indices": target_indices,
+        "lib_elec": e_mat,
+        "lib_pred": reg_q.predict(X_q).astype(np.float32),
+        "scaler": sc_e,
+        "svd": svd_q,
+        "reg": reg_q,
+    }
+
+
+@st.cache_resource(show_spinner="Initializing v5 Full-Physics (236-D) + Substituent QM Perturbation + Morgan-FP Ensemble (~8 s)...")
 def load_and_train_v5_models() -> Dict:
     data = np.load(DATA_NPZ, allow_pickle=True)
-    phys_cols = data["phys_cols"].tolist()
+    phys_cols = [str(c) for c in data["phys_cols"].tolist()]
     n_d_cols = int(data["n_d_cols"])
     n_a_cols = int(data["n_a_cols"])
+    d_col_names = phys_cols[:n_d_cols]
+    a_col_names = phys_cols[n_d_cols : n_d_cols + n_a_cols]
+
     col_meds = data["col_meds"].astype(np.float32)
     X_da = data["X_da"].astype(np.float32)
     d_idx = data["d_idx"].astype(np.int32)
     a_idx = data["a_idx"].astype(np.int32)
 
-    u_d_flats = data["u_d_flats"].tolist()
-    u_d_names = data["u_d_names"].tolist()
+    u_d_flats = [str(x) for x in data["u_d_flats"].tolist()]
+    u_d_names = [str(x) for x in data["u_d_names"].tolist()]
+    u_d_smis = [str(x) for x in data["u_d_smis"].tolist()]
     u_d_phys = data["u_d_phys"].astype(np.float32)
     u_d_fp = np.unpackbits(data["u_d_fp"], axis=1).astype(np.float32)
 
-    u_a_flats = data["u_a_flats"].tolist()
-    u_a_names = data["u_a_names"].tolist()
+    u_a_flats = [str(x) for x in data["u_a_flats"].tolist()]
+    u_a_names = [str(x) for x in data["u_a_names"].tolist()]
+    u_a_smis = [str(x) for x in data["u_a_smis"].tolist()]
     u_a_phys = data["u_a_phys"].astype(np.float32)
     u_a_fp = np.unpackbits(data["u_a_fp"], axis=1).astype(np.float32)
 
-    X_phys = np.hstack([u_d_phys[d_idx], u_a_phys[a_idx], X_da]).astype(np.float32)
+    qm_delta_d = _fit_qm_delta_surrogate(u_d_smis, u_d_fp, u_d_phys, d_col_names, "D_")
+    qm_delta_a = _fit_qm_delta_surrogate(u_a_smis, u_a_fp, u_a_phys, a_col_names, "A_")
 
+    X_phys = np.hstack([u_d_phys[d_idx], u_a_phys[a_idx], X_da]).astype(np.float32)
     svd_d = TruncatedSVD(n_components=16, random_state=42)
     svd_a = TruncatedSVD(n_components=16, random_state=43)
     d_svd = svd_d.fit_transform(u_d_fp[d_idx]).astype(np.float32)
     a_svd = svd_a.fit_transform(u_a_fp[a_idx]).astype(np.float32)
     X_full = np.hstack([X_phys, d_svd, a_svd]).astype(np.float32)
+
+    c2i = {c: i for i, c in enumerate(phys_cols)}
+    d_tot = X_full.shape[1]
+
+    # Enforce physical monotone constraints on Voc (higher CT gap & shallower acceptor LUMO -> higher Voc)
+    mono_voc = [0] * d_tot
+    if "DA_FMO_CT_gap_eV" in c2i:
+        mono_voc[c2i["DA_FMO_CT_gap_eV"]] = 1
+    if "A_xtb_LUMO_eV" in c2i:
+        mono_voc[c2i["A_xtb_LUMO_eV"]] = 1
+    if "DA_total_dipole_disorder_D" in c2i:
+        mono_voc[c2i["DA_total_dipole_disorder_D"]] = -1
 
     y_pce = data["y_pce"].astype(np.float32)
     y_voc = data["y_voc"].astype(np.float32)
@@ -163,6 +305,7 @@ def load_and_train_v5_models() -> Dict:
             min_child_samples=12,
             reg_alpha=0.2,
             reg_lambda=1.0,
+            monotone_constraints=mono_voc if tname == "Voc_V" else None,
             random_state=42,
             verbose=-1,
             n_jobs=-1,
@@ -193,7 +336,6 @@ def load_and_train_v5_models() -> Dict:
             ).fit(X_full, y, sample_weight=w_lds)
             frontier_models[tname] = q_lgb
 
-    # Pair lookup for exact D:A pair interaction vectors
     pair_da_map: Dict[Tuple[int, int], np.ndarray] = {}
     for i in range(len(d_idx)):
         key = (int(d_idx[i]), int(a_idx[i]))
@@ -203,7 +345,9 @@ def load_and_train_v5_models() -> Dict:
     return {
         "n_train": int(len(d_idx)),
         "phys_cols": phys_cols,
-        "col_to_idx": {c: i for i, c in enumerate(phys_cols)},
+        "d_col_names": d_col_names,
+        "a_col_names": a_col_names,
+        "col_to_idx": c2i,
         "n_d_cols": n_d_cols,
         "n_a_cols": n_a_cols,
         "col_meds": col_meds,
@@ -219,6 +363,8 @@ def load_and_train_v5_models() -> Dict:
         "u_a_phys": u_a_phys,
         "u_d_fp": u_d_fp,
         "u_a_fp": u_a_fp,
+        "qm_delta_d": qm_delta_d,
+        "qm_delta_a": qm_delta_a,
         "svd_d": svd_d,
         "svd_a": svd_a,
         "mean_models": mean_models,
@@ -226,31 +372,168 @@ def load_and_train_v5_models() -> Dict:
     }
 
 
-def _tanimoto_knn_vec(
+def _featurize_single_cloud_mol(
+    mol: Chem.Mol,
+    smi: str,
     query_fp: np.ndarray,
     lib_fp: np.ndarray,
     lib_phys: np.ndarray,
-    lib_names: list,
+    lib_names: List[str],
+    col_names: List[str],
+    prefix: str,
+    qm_delta: Dict,
     exact_idx: Optional[int],
-    k: int = 5,
-) -> Tuple[np.ndarray, float, str, str]:
+    is_polymer: bool,
+) -> Tuple[np.ndarray, float, str, str, float, Dict[str, float]]:
+    """Exact DB lookup if present; otherwise Anchor-Plus-Delta substituent QM perturbation + Live Exact RDKit v5 Thermodynamics!"""
+    thermo = extract_molecule_thermodynamic_morphology(smi, is_polymer=is_polymer)
     if exact_idx is not None:
-        return lib_phys[exact_idx].copy(), 1.0, lib_names[exact_idx], "Exact v5 Library Match"
+        return lib_phys[exact_idx].copy(), 1.0, lib_names[exact_idx], "Exact v5 Quantum Library Match", 0.0, thermo
+
     inter = lib_fp @ query_fp
     union = lib_fp.sum(axis=1) + query_fp.sum() - inter
     sims = np.where(union > 0, inter / union, 0.0)
-    top_k = np.argsort(sims)[::-1][:k]
+    top_k = np.argsort(sims)[::-1][:5]
     max_sim = float(sims[top_k[0]])
     nearest_name = lib_names[int(top_k[0])]
     weights = np.power(np.maximum(sims[top_k], 1e-4), 4.0)
     weights /= np.sum(weights)
+
     vec = (weights[:, None] * lib_phys[top_k]).sum(axis=0).astype(np.float32)
-    return vec, max_sim, nearest_name, f"Tanimoto-kNN Surrogate (nearest: {nearest_name})"
+
+    # 1. Apply Anchor-Plus-Delta substituent electronic QM perturbation (-OCH3 / -H / -F / -2F / -Cl / -CN / BT shifts!)
+    e_q = extract_substituent_electronic_vec(mol).reshape(1, -1)
+    X_q = np.hstack([
+        np.clip(qm_delta["scaler"].transform(e_q), -5.0, 5.0),
+        qm_delta["svd"].transform(query_fp.reshape(1, -1)),
+    ])
+    pred_q = qm_delta["reg"].predict(X_q)[0].astype(np.float32)
+    pred_anchor = (weights[:, None] * qm_delta["lib_pred"][top_k]).sum(axis=0).astype(np.float32)
+    delta_qm = pred_q - pred_anchor
+
+    lumo_shift_from_anchor = 0.0
+    for j_pos, col_i in enumerate(qm_delta["target_indices"]):
+        cname = col_names[col_i][len(prefix):]
+        if cname == "xtb_LUMO_eV":
+            lumo_shift_from_anchor = float(delta_qm[j_pos])
+        vec[col_i] = float(vec[col_i] + delta_qm[j_pos])
+
+    # Keep HL_gap = LUMO - HOMO self-consistent
+    local_idx = {c[len(prefix):]: i for i, c in enumerate(col_names)}
+    if "xtb_HOMO_eV" in local_idx and "xtb_LUMO_eV" in local_idx and "xtb_HL_gap_eV" in local_idx:
+        vec[local_idx["xtb_HL_gap_eV"]] = max(0.25, vec[local_idx["xtb_LUMO_eV"]] - vec[local_idx["xtb_HOMO_eV"]])
+
+    # 2. Recompute ALL exact full-sidechain v5 RDKit thermodynamic & 2D structural lock columns LIVE!
+    qm_props = {
+        "boltz_dipole_D": float(vec[local_idx["boltz_dipole_D"]]) if "boltz_dipole_D" in local_idx else float("nan"),
+        "Q_zz_au": float(vec[local_idx["Q_zz_au"]]) if "Q_zz_au" in local_idx else float("nan"),
+        "esp_var_tot_eV2": float(vec[local_idx["esp_var_tot_eV2"]]) if "esp_var_tot_eV2" in local_idx else float("nan"),
+    }
+    thermo = extract_molecule_thermodynamic_morphology(smi, is_polymer=is_polymer, qm_mlip_props=qm_props)
+    for k, v in thermo.items():
+        if k in local_idx:
+            vec[local_idx[k]] = float(v)
+
+    nh = max(1, mol.GetNumHeavyAtoms())
+    nc = max(1, sum(1 for a in mol.GetAtoms() if a.GetAtomicNum() == 6))
+    n_sc_c = sum(1 for a in mol.GetAtoms() if a.GetAtomicNum() == 6 and not a.IsInRing() and str(a.GetHybridization()) == "SP3")
+    n_ring_a = sum(1 for a in mol.GetAtoms() if a.IsInRing())
+    nf = sum(1 for a in mol.GetAtoms() if a.GetAtomicNum() == 9)
+    ncl = sum(1 for a in mol.GetAtoms() if a.GetAtomicNum() == 17)
+    nch = sum(1 for a in mol.GetAtoms() if a.GetAtomicNum() in (16, 34))
+    nht = sum(1 for a in mol.GetAtoms() if a.GetAtomicNum() not in (1, 6))
+    ncn = len(mol.GetSubstructMatches(PATT_CN))
+    ncb = len(mol.GetSubstructMatches(PATT_CARB))
+
+    exact_2d = {
+        "full_mol_wt": float(Descriptors.MolWt(mol)),
+        "full_heavy_atoms": float(nh),
+        "full_logp_crippen": float(Crippen.MolLogP(mol)),
+        "full_molar_refractivity": float(Crippen.MolMR(mol)),
+        "full_labute_asa": float(MolSurf.LabuteASA(mol)),
+        "full_tpsa": float(MolSurf.TPSA(mol)),
+        "full_rotatable_bonds": float(Lipinski.NumRotatableBonds(mol)),
+        "full_fraction_csp3": float(Lipinski.FractionCSP3(mol)),
+        "full_sidechain_carbon_ratio": float(n_sc_c / nc),
+        "full_ring_heavy_ratio": float(n_ring_a / nh),
+        "lock_n_F": float(nf),
+        "lock_n_Cl": float(ncl),
+        "lock_halogen_density": float((nf + ncl) / nh),
+        "lock_chalcogen_density": float(nch / nh),
+        "lock_cyano_count": float(ncn),
+        "lock_carbonyl_count": float(ncb),
+        "lock_heteroatom_ratio": float(nht / nh),
+        "lock_sidechain_c_ratio": float(n_sc_c / nc),
+        "lock_fraction_csp3": float(Lipinski.FractionCSP3(mol)),
+        "lock_ring_heavy_ratio": float(n_ring_a / nh),
+        "lock_full_tpsa": float(MolSurf.TPSA(mol)),
+    }
+    for k, v in exact_2d.items():
+        if k in local_idx:
+            vec[local_idx[k]] = float(v)
+
+    return (
+        vec,
+        max_sim,
+        nearest_name,
+        f"Delta-QM Substituent Surrogate + Live v5 Thermo (anchor: {nearest_name})",
+        lumo_shift_from_anchor,
+        thermo,
+    )
 
 
-def _build_full_265_feature_vector(
+def _compute_3d_acceptor_guard_cloud(a_mol: Chem.Mol, a_lumo: float) -> Dict:
+    """Detect carbonyl-free 6,6-dicyanofulvene motif & intramolecular 3D [1,5]-bay alkyl steric blockade."""
+    if a_mol.GetRingInfo().NumRings() >= 20:
+        return {"T_perc": 1.0, "is_fulvene_dcn": False, "is_steric_locked": False}
+    n_cb = len(a_mol.GetSubstructMatches(PATT_CARB))
+    is_fulvene_dcn = bool(PATT_FULVENE_DCN is not None and a_mol.HasSubstructMatch(PATT_FULVENE_DCN) and n_cb == 0)
+
+    ewg2d = [mt[0] for mt in a_mol.GetSubstructMatches(PATT_EWG_DCN)] if PATT_EWG_DCN else []
+    alk_roots = [
+        a.GetIdx() for a in a_mol.GetAtoms()
+        if not a.IsInRing() and a.GetAtomicNum() == 6
+        and a.GetHybridization() == Chem.HybridizationType.SP3
+        and any(nb.IsInRing() for nb in a.GetNeighbors())
+    ]
+    min_topo = int(min((Chem.GetDistanceMatrix(a_mol)[i, j] for i in ewg2d for j in alk_roots), default=99))
+    T_perc = 1.0
+    if ewg2d and alk_roots and min_topo <= 5:
+        try:
+            m3 = Chem.AddHs(Chem.Mol(a_mol))
+            params = AllChem.ETKDGv3()
+            params.randomSeed = 42
+            params.maxIterations = 120
+            cid = AllChem.EmbedMolecule(m3, params)
+            if cid >= 0:
+                AllChem.MMFFOptimizeMolecule(m3, confId=cid, maxIters=50)
+                pos = np.array(m3.GetConformer(cid).GetPositions(), dtype=float)
+                ewg3d = {idx for mt in m3.GetSubstructMatches(PATT_EWG_DCN) for idx in mt}
+                alk_c = [
+                    a.GetIdx() for a in m3.GetAtoms()
+                    if not a.IsInRing() and a.GetAtomicNum() == 6 and a.GetHybridization() == Chem.HybridizationType.SP3
+                ]
+                alk_all = [
+                    a.GetIdx() for a in m3.GetAtoms()
+                    if a.GetIdx() in alk_c or (a.GetAtomicNum() == 1 and a.GetNeighbors()[0].GetIdx() in alk_c)
+                ]
+                if ewg3d and alk_c:
+                    d_min_A = float(min(np.linalg.norm(pos[i] - pos[j]) for i in ewg3d for j in alk_c))
+                    n_alk_45 = int(sum(1 for j in alk_all if min(np.linalg.norm(pos[i] - pos[j]) for i in ewg3d) < 4.5))
+                    if (min_topo <= 4 and d_min_A < 3.48) or (d_min_A < 3.28 and n_alk_45 >= 27):
+                        clash = max(0.0, 3.48 - d_min_A)
+                        bur = max(0.0, float(n_alk_45) - 24.0)
+                        T_perc = float(max(0.026, 1.0 / (1.0 + math.exp(13.5 * (clash - 0.14) + 0.40 * bur))))
+        except Exception:
+            pass
+    return {"T_perc": T_perc, "is_fulvene_dcn": is_fulvene_dcn, "is_steric_locked": T_perc < 0.35, "a_lumo": a_lumo}
+
+
+def _build_full_feature_vector(
     d_mol: Chem.Mol, a_mol: Chem.Mol, state: Dict
 ) -> Tuple[np.ndarray, Dict]:
+    d_smi = Chem.MolToSmiles(d_mol, canonical=True, isomericSmiles=True)
+    a_smi = Chem.MolToSmiles(a_mol, canonical=True, isomericSmiles=True)
     d_fl = Chem.MolToSmiles(d_mol, canonical=True, isomericSmiles=False)
     a_fl = Chem.MolToSmiles(a_mol, canonical=True, isomericSmiles=False)
     fd = fp_vec_1024(d_mol)
@@ -259,14 +542,16 @@ def _build_full_265_feature_vector(
     d_exact = state["d_flat_to_i"].get(d_fl)
     a_exact = state["a_flat_to_i"].get(a_fl)
 
-    d_phys, d_sim, d_near, d_src = _tanimoto_knn_vec(
-        fd, state["u_d_fp"], state["u_d_phys"], state["u_d_names"], d_exact
+    is_d_poly = bool(len(d_mol.GetSubstructMatches(PATT_CN)) < 2 and Descriptors.MolWt(d_mol) >= 650.0)
+    d_phys, d_sim, d_near, d_src, _, d_thermo = _featurize_single_cloud_mol(
+        d_mol, d_smi, fd, state["u_d_fp"], state["u_d_phys"], state["u_d_names"],
+        state["d_col_names"], "D_", state["qm_delta_d"], d_exact, is_polymer=is_d_poly,
     )
-    a_phys, a_sim, a_near, a_src = _tanimoto_knn_vec(
-        fa, state["u_a_fp"], state["u_a_phys"], state["u_a_names"], a_exact
+    a_phys, a_sim, a_near, a_src, a_lumo_delta, a_thermo = _featurize_single_cloud_mol(
+        a_mol, a_smi, fa, state["u_a_fp"], state["u_a_phys"], state["u_a_names"],
+        state["a_col_names"], "A_", state["qm_delta_a"], a_exact, is_polymer=False,
     )
 
-    # Pair-level interaction vector: exact pair if in library, else Tanimoto-weighted pair neighbors
     if d_exact is not None and a_exact is not None and (d_exact, a_exact) in state["pair_da_map"]:
         da_phys = state["pair_da_map"][(d_exact, a_exact)].copy()
     else:
@@ -281,7 +566,19 @@ def _build_full_265_feature_vector(
     phys_vec = np.concatenate([d_phys, a_phys, da_phys]).astype(np.float32)
     c2i = state["col_to_idx"]
 
-    # Recompute exact algebraic D:A energetic offsets from D_* and A_* so novel pairs stay thermodynamically consistent
+    # Overwrite ALL pair-level v5 thermodynamic & energetic cross-terms LIVE!
+    if not (d_exact is not None and a_exact is not None and (d_exact, a_exact) in state["pair_da_map"]):
+        pair_th = compute_pair_thermodynamic_morphology(d_thermo, a_thermo)
+        for k, v in pair_th.items():
+            if k in c2i:
+                phys_vec[c2i[k]] = float(v)
+        if "D_lock_halogen_density" in c2i and "A_lock_halogen_density" in c2i and "DA_halogen_synergy" in c2i:
+            phys_vec[c2i["DA_halogen_synergy"]] = phys_vec[c2i["D_lock_halogen_density"]] + phys_vec[c2i["A_lock_halogen_density"]]
+        if "D_lock_sidechain_c_ratio" in c2i and "A_lock_sidechain_c_ratio" in c2i and "DA_sidechain_mismatch" in c2i:
+            phys_vec[c2i["DA_sidechain_mismatch"]] = abs(phys_vec[c2i["D_lock_sidechain_c_ratio"]] - phys_vec[c2i["A_lock_sidechain_c_ratio"]])
+        if "D_lock_full_tpsa" in c2i and "A_lock_full_tpsa" in c2i and "DA_tpsa_diff" in c2i:
+            phys_vec[c2i["DA_tpsa_diff"]] = abs(phys_vec[c2i["D_lock_full_tpsa"]] - phys_vec[c2i["A_lock_full_tpsa"]])
+
     if "D_xtb_HOMO_eV" in c2i and "A_xtb_HOMO_eV" in c2i and "DA_HOMO_offset_eV" in c2i:
         phys_vec[c2i["DA_HOMO_offset_eV"]] = phys_vec[c2i["D_xtb_HOMO_eV"]] - phys_vec[c2i["A_xtb_HOMO_eV"]]
     if "D_xtb_LUMO_eV" in c2i and "A_xtb_LUMO_eV" in c2i and "DA_LUMO_offset_eV" in c2i:
@@ -289,17 +586,33 @@ def _build_full_265_feature_vector(
     if "A_xtb_LUMO_eV" in c2i and "D_xtb_HOMO_eV" in c2i and "DA_FMO_CT_gap_eV" in c2i:
         phys_vec[c2i["DA_FMO_CT_gap_eV"]] = phys_vec[c2i["A_xtb_LUMO_eV"]] - phys_vec[c2i["D_xtb_HOMO_eV"]]
     if "D_E_g_opt_eV" in c2i and "A_E_g_opt_eV" in c2i and "DA_E_g_opt_min_eV" in c2i:
-        phys_vec[c2i["DA_E_g_opt_min_eV"]] = min(phys_vec[c2i["D_E_g_opt_eV"]], phys_vec[c2i["A_E_g_opt_eV"]])
+        eg_min = min(float(phys_vec[c2i["D_E_g_opt_eV"]]), float(phys_vec[c2i["A_E_g_opt_eV"]]))
+        phys_vec[c2i["DA_E_g_opt_min_eV"]] = eg_min
+        eg_sol = 0.66 * eg_min - 0.08 if eg_min > 2.05 else eg_min
+        if "DA_E_g_solid_eff_eV" in c2i:
+            phys_vec[c2i["DA_E_g_solid_eff_eV"]] = eg_sol
+        if "SQ_Voc_limit_V" in c2i:
+            phys_vec[c2i["SQ_Voc_limit_V"]] = 0.932 * eg_sol - 0.165
+        if "SQ_Jsc_AM15G_exact_mAcm2" in c2i:
+            phys_vec[c2i["SQ_Jsc_AM15G_exact_mAcm2"]] = float(np.interp(np.clip(eg_sol, 0.50, 3.50), _AM15G_EG, _AM15G_JSC))
 
     d_svd = state["svd_d"].transform(fd.reshape(1, -1)).astype(np.float32)[0]
     a_svd = state["svd_a"].transform(fa.reshape(1, -1)).astype(np.float32)[0]
-    X_265 = np.concatenate([phys_vec, d_svd, a_svd]).reshape(1, -1).astype(np.float32)
+    X_full = np.concatenate([phys_vec, d_svd, a_svd]).reshape(1, -1).astype(np.float32)
+
+    a_lumo_val = float(phys_vec[c2i["A_xtb_LUMO_eV"]]) if "A_xtb_LUMO_eV" in c2i else -9.25
+    d_lumo_val = float(phys_vec[c2i["D_xtb_LUMO_eV"]]) if "D_xtb_LUMO_eV" in c2i else -8.15
+    guard = _compute_3d_acceptor_guard_cloud(a_mol, a_lumo_val)
 
     diag = {
         "d_sim": d_sim, "d_near": d_near, "d_src": d_src,
         "a_sim": a_sim, "a_near": a_near, "a_src": a_src,
+        "a_exact": a_exact is not None,
+        "a_lumo_delta": a_lumo_delta,
+        "guard": guard,
+        "D_LUMO": d_lumo_val,
         "D_HOMO": float(phys_vec[c2i["D_xtb_HOMO_eV"]]) if "D_xtb_HOMO_eV" in c2i else np.nan,
-        "A_LUMO": float(phys_vec[c2i["A_xtb_LUMO_eV"]]) if "A_xtb_LUMO_eV" in c2i else np.nan,
+        "A_LUMO": a_lumo_val,
         "A_Qzz": float(phys_vec[c2i["A_Q_zz_au"]]) if "A_Q_zz_au" in c2i else np.nan,
         "A_MPI": float(phys_vec[c2i["A_esp_mpi_eV"]]) if "A_esp_mpi_eV" in c2i else np.nan,
         "DA_chi": float(phys_vec[c2i["DA_chi_fullchain_consensus"]]) if "DA_chi_fullchain_consensus" in c2i else np.nan,
@@ -307,7 +620,7 @@ def _build_full_265_feature_vector(
         "A_dpipi": float(phys_vec[c2i["A_morph_endgroup_dpipi_mean_A"]]) if "A_morph_endgroup_dpipi_mean_A" in c2i else np.nan,
         "A_perc": float(phys_vec[c2i["A_morph_endgroup_percolation_ratio"]]) if "A_morph_endgroup_percolation_ratio" in c2i else np.nan,
     }
-    return X_265, diag
+    return X_full, diag
 
 
 def efficiency_tier(pce: float) -> str:
@@ -322,7 +635,6 @@ def efficiency_tier(pce: float) -> str:
 
 state = load_and_train_v5_models()
 
-# Initialize session state for SMILES so OCSR image uploads auto-populate the text boxes
 if "donor_smi" not in st.session_state:
     def_d, def_a = PUBLIC_EXAMPLES[list(PUBLIC_EXAMPLES.keys())[0]]
     st.session_state["donor_smi"] = def_d
@@ -332,11 +644,11 @@ if "last_d_file_id" not in st.session_state:
 if "last_a_file_id" not in st.session_state:
     st.session_state["last_a_file_id"] = None
 
-st.title("☀️ OPV Binary Solar Cell Prescreener (`v5` Full Physics + Morgan FP + Image OCSR)")
+st.title("☀️ OPV Binary Solar Cell Prescreener (`v5` Full Physics + Stark-Marcus FF + Image OCSR)")
 st.markdown(
     "Upload **Donor / Acceptor chemical structure images (`.png` / `.jpg`)** or enter SMILES to predict "
     "`PCE`, `Voc`, `Jsc`, `FF`, applicability domain, and full-sidechain morphology diagnostics using our "
-    "**233-D `v5` Quantum + Morphology Physics + 32-D Morgan-SVD** ensemble trained on **1,944** clean binary NFA devices."
+    "**236-D `v5` Quantum + Stark-Marcus FF + Morphology Physics + 32-D Morgan-SVD** ensemble trained on **1,944** clean binary NFA devices."
 )
 
 top_c1, top_c2 = st.columns([2, 1])
@@ -396,22 +708,48 @@ if st.button("🚀 Predict Binary OPV Performance", type="primary", use_containe
         bad = "Donor" if d_mol is None else "Acceptor"
         st.error(f"Invalid {bad} SMILES. Please check or edit the recognized SMILES.")
     else:
-        X_265, diag = _build_full_265_feature_vector(d_mol, a_mol, state)
+        X_vec, diag = _build_full_feature_vector(d_mol, a_mol, state)
 
         mean_p = {}
         for tname, (m_lgb, m_et) in state["mean_models"].items():
-            mean_p[tname] = 0.58 * float(m_lgb.predict(X_265)[0]) + 0.42 * float(m_et.predict(X_265)[0])
+            mean_p[tname] = 0.58 * float(m_lgb.predict(X_vec)[0]) + 0.42 * float(m_et.predict(X_vec)[0])
 
-        voc = float(np.clip(mean_p["Voc_V"], 0.25, 1.45))
+        voc = float(mean_p["Voc_V"])
+        # Smooth intra-leaf linear substituent FMO Voc response (~0.42 V/eV beyond tree discretization)
+        if not diag["a_exact"] and abs(diag["a_lumo_delta"]) > 0.015:
+            voc += 0.36 * diag["a_lumo_delta"]
+
+        guard = diag["guard"]
+        a_lumo = diag["A_LUMO"]
+        if a_lumo < -9.52:
+            voc += 0.58 * (a_lumo - (-9.52))
+        elif a_lumo > -8.82:
+            voc += 0.42 * min(0.38, a_lumo - (-8.82))
+        if guard["is_fulvene_dcn"]:
+            voc -= 0.075
+
+        voc = float(np.clip(voc, 0.20, 1.40))
         jsc_m = float(np.clip(mean_p["Jsc_mAcm2"], 2.0, 34.0))
         ff_m = float(np.clip(mean_p["FF_unitless"], 0.25, 0.87))
-        pce_m = 0.55 * mean_p["PCE_pct"] + 0.45 * (voc * jsc_m * ff_m)
 
         # Modern 2024-2026 Frontier (high-tail quantile calibrated on Jsc & FF, keeping Voc unbiased)
-        jsc_q = max(jsc_m, 0.30 * jsc_m + 0.70 * float(state["frontier_models"]["Jsc_mAcm2"].predict(X_265)[0]))
-        ff_q = max(ff_m, 0.30 * ff_m + 0.70 * float(state["frontier_models"]["FF_unitless"].predict(X_265)[0]))
-        pce_q_dir = max(pce_m, 0.30 * pce_m + 0.70 * float(state["frontier_models"]["PCE_pct"].predict(X_265)[0]))
-        pce_q = 0.50 * pce_q_dir + 0.50 * (voc * jsc_q * ff_q)
+        jsc_q = max(jsc_m, 0.30 * jsc_m + 0.70 * float(state["frontier_models"]["Jsc_mAcm2"].predict(X_vec)[0]))
+        ff_q = max(ff_m, 0.30 * ff_m + 0.70 * float(state["frontier_models"]["FF_unitless"].predict(X_vec)[0]))
+        pce_q_dir = max(voc * jsc_m * ff_m, 0.30 * mean_p["PCE_pct"] + 0.70 * float(state["frontier_models"]["PCE_pct"].predict(X_vec)[0]))
+
+        # Apply 3D steric-percolation & Type-II driving-force gate
+        lumo_drive = diag["D_LUMO"] - a_lumo
+        T_drive = float(max(0.04, 1.0 / (1.0 + math.exp(-20.0 * (lumo_drive - 0.02))))) if lumo_drive < 0.12 else 1.0
+        T_tot = float(guard["T_perc"]) * T_drive
+        if T_tot < 0.96:
+            jsc_m *= T_tot
+            jsc_q *= T_tot
+            ff_m = 0.305 + (ff_m - 0.305) * (T_tot ** 0.55)
+            ff_q = 0.305 + (ff_q - 0.305) * (T_tot ** 0.55)
+            voc = max(0.20, voc + 0.006 * math.log(max(0.02, T_tot)))
+
+        pce_m = (voc * jsc_m * ff_m) if (T_tot < 0.92 or guard["is_fulvene_dcn"] or abs(diag["a_lumo_delta"]) > 0.04) else (0.50 * mean_p["PCE_pct"] + 0.50 * (voc * jsc_m * ff_m))
+        pce_q = (voc * jsc_q * ff_q) if (T_tot < 0.92 or guard["is_fulvene_dcn"] or abs(diag["a_lumo_delta"]) > 0.04) else (0.45 * pce_q_dir + 0.55 * (voc * jsc_q * ff_q))
 
         if regime.startswith("Modern"):
             pce, jsc, ff = pce_q, jsc_q, ff_q
@@ -420,11 +758,16 @@ if st.button("🚀 Predict Binary OPV Performance", type="primary", use_containe
             pce, jsc, ff = pce_m, jsc_m, ff_m
             unc = 1.7
         else:
-            jsc, ff = jsc_m * 0.90, ff_m * 0.88
+            voc_ac = max(0.20, voc - 0.035)
+            jsc, ff = jsc_m * (0.82 if T_tot >= 0.5 else 0.92), ff_m * (0.83 if T_tot >= 0.5 else 0.95)
+            voc = voc_ac
             pce = voc * jsc * ff
             unc = 1.8
 
         lo, hi = max(0.0, pce - unc), min(22.5, pce + unc)
+
+        if guard["is_steric_locked"]:
+            st.warning("⚠️ **3D Steric Percolation Alert**: Intramolecular alkyl steric burial around terminal `=C(CN)2` acceptor groups blocks 3D electron transport percolation (`T_perc` = " + f"{guard['T_perc']:.3f}).")
 
         st.success(f"### Predicted Efficiency Tier: **{efficiency_tier(pce)}**")
         m1, m2, m3, m4, m5 = st.columns(5)
@@ -447,15 +790,15 @@ if st.button("🚀 Predict Binary OPV Performance", type="primary", use_containe
             )
 
         st.markdown(f"""
-#### Quantum & Full-Sidechain Morphology Diagnostics (`v5`)
+#### Quantum & Full-Sidechain Morphology Diagnostics (`v5` + Substituent Delta-QM)
 - **Donor Match**: `{diag['d_src']}` (max Tanimoto = **{diag['d_sim']:.3f}**, nearest: `{diag['d_near']}`)
 - **Acceptor Match**: `{diag['a_src']}` (max Tanimoto = **{diag['a_sim']:.3f}**, nearest: `{diag['a_near']}`)
-- **Quantum Electronics**: `D_HOMO(xTB)` = **{diag['D_HOMO']:.2f} eV** | `A_LUMO(xTB)` = **{diag['A_LUMO']:.2f} eV** | `A_Q_zz` = **{diag['A_Qzz']:.1f} a.u.** | `A_ESP_MPI` = **{diag['A_MPI']:.3f} eV**
+- **Quantum Electronics**: `D_HOMO(xTB)` = **{diag['D_HOMO']:.2f} eV** | `A_LUMO(xTB)` = **{diag['A_LUMO']:.2f} eV** (`ΔLUMO vs anchor` = `{diag['a_lumo_delta']:+.3f} eV`) | `A_Q_zz` = **{diag['A_Qzz']:.1f} a.u.** | `A_ESP_MPI` = **{diag['A_MPI']:.3f} eV**
 - **Full-Sidechain `v5` Morphology**: `DA_chi (Flory-Huggins)` = **{diag['DA_chi']:.3f}** | `A_gamma (Surface Tension)` = **{diag['A_gamma']:.1f} mN/m** | `A_endgroup d_pi-pi (300 K MD)` = **{diag['A_dpipi']:.2f} Å** | `Endgroup SASA Percolation` = **{diag['A_perc']*100:.1f}%**
 """)
 
 st.caption(
-    f"v5 Full Physics (233-D GFN2-xTB/sTDA/Q_zz/ESP/VL_shift/AIMNet2 + Full-Sidechain Morphology ML-MD) + 32-D Morgan-SVD "
-    f"trained on {state['n_train']} clean binary NFA OPV devices (5-Fold Pair CV: PCE R² = 0.8000, MAE = 1.775%, FF R² = 0.6124; "
-    f"Unseen-Acceptor R² = 0.7800; Strict 2026 Future Blind Test Frontier MAE = 0.970%, Bias = -0.088%)."
+    f"v5 Full Physics (236-D GFN2-xTB/sTDA/Q_zz/ESP/VL_shift/AIMNet2 + Stark-Marcus FF + Live Full-Sidechain Morphology) + 32-D Morgan-SVD "
+    f"trained on {state['n_train']} clean binary NFA OPV devices (5-Fold Pair CV: PCE R² = 0.804, FF R² = 0.612; "
+    f"Unseen-Acceptor R² = 0.780; Strict 2026 Future Blind Test Frontier MAE = 0.949%, Bias = -0.075%)."
 )

@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+    body { background: transparent; color: #1e293b; overflow: hidden; }
+    .card {
+      border: 2px dashed #cbd5e1;
+      border-radius: 12px;
+      background: #ffffff;
+      padding: 12px 14px;
+      transition: all 0.16s ease;
+      outline: none;
+    }
+    .card:focus, .card.focused, .card.dragover {
+      border-color: var(--accent, #d24723);
+      background: #fffaf8;
+      box-shadow: 0 0 0 3px rgba(210, 71, 35, 0.12);
+    }
+    .top-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .prompt-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: #0f172a;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .prompt-sub {
+      font-size: 12px;
+      color: #64748b;
+      margin-top: 4px;
+      line-height: 1.45;
+    }
+    .kbd {
+      display: inline-block;
+      padding: 1px 6px;
+      font-size: 11px;
+      font-family: Consolas, monospace;
+      font-weight: 700;
+      color: #0f172a;
+      background: #f1f5f9;
+      border: 1px solid #cbd5e1;
+      border-radius: 4px;
+    }
+    .btn-row {
+      display: flex;
+      gap: 7px;
+      flex-wrap: wrap;
+      margin-top: 9px;
+    }
+    button {
+      border: 1px solid #cbd5e1;
+      background: #f8fafc;
+      color: #0f172a;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 6px 11px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: all 0.14s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    button:hover {
+      border-color: #64748b;
+      background: #f1f5f9;
+    }
+    button.primary {
+      background: var(--accent, #d24723);
+      color: #ffffff;
+      border-color: var(--accent, #d24723);
+    }
+    button.primary:hover { opacity: 0.92; }
+    button.crop-btn {
+      background: #0f766e;
+      color: #ffffff;
+      border-color: #0f766e;
+      display: none;
+    }
+    button.crop-btn.visible { display: inline-flex; }
+    .canvas-wrap {
+      display: none;
+      margin-top: 10px;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 8px;
+      text-align: center;
+      position: relative;
+    }
+    .canvas-wrap.visible { display: block; }
+    canvas {
+      max-width: 100%;
+      cursor: crosshair;
+      border-radius: 4px;
+      background: #ffffff;
+      box-shadow: 0 1px 4px rgba(0,0,0,0.07);
+    }
+    .hint-bar {
+      font-size: 11.5px;
+      color: #475569;
+      margin-top: 6px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .status-msg {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #0f766e;
+    }
+    .status-msg.err { color: #b91c1c; }
+  </style>
+</head>
+<body>
+  <div class="card" id="pasteCard" tabindex="0">
+    <div class="top-row">
+      <div class="prompt-title" id="titleEl">📸 受体结构式截图粘贴区</div>
+      <span class="status-msg" id="statusEl">点击此区域后按 Ctrl+V 即可粘贴截图</span>
+    </div>
+    <div class="prompt-sub">
+      用微信 / QQ / <span class="kbd">Win+Shift+S</span> / Snipaste 截取论文中的分子结构式后，<b>点击此框并按 <span class="kbd">Ctrl+V</span></b>（或点击下方“读取剪贴板”按钮 / 直接拖入图片）。若截图含多个分子，可在下方预览图上<b>按住鼠标拖拽框选单个受体</b>再点击裁剪识别！
+    </div>
+
+    <input type="file" id="fileInput" accept="image/*" hidden />
+    <div class="btn-row">
+      <button type="button" class="primary" id="clipBtn">📋 一键读取剪贴板截图</button>
+      <button type="button" id="uploadBtn">📁 选择本地截图文件</button>
+      <button type="button" class="crop-btn" id="applyCropBtn">✂️ 仅识别框选分子区域</button>
+      <button type="button" id="fullBtn" style="display:none;">🔄 识别完整原图</button>
+      <button type="button" id="clearBtn" style="display:none;color:#b91c1c;">🗑️ 清空截图</button>
+    </div>
+
+    <div class="canvas-wrap" id="canvasWrap">
+      <canvas id="imgCanvas"></canvas>
+      <div class="hint-bar">
+        <span>💡 提示：若截图中包含标号如 <code>(a) Y6</code> 或相邻分子，直接<b>在图上拖动鼠标画框</b>即可精准裁剪！</span>
+        <span id="dimInfo"></span>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function sendToStreamlit(type, payload) {
+      window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, payload || {}), "*");
+    }
+    function updateHeight() {
+      const h = document.body.scrollHeight + 6;
+      sendToStreamlit("streamlit:setFrameHeight", { height: Math.max(128, h) });
+    }
+
+    let slotKey = "acceptor";
+    let baseImg = null;
+    let scaleRatio = 1.0;
+    let isDragging = false;
+    let startX = 0, startY = 0, curX = 0, curY = 0;
+    let hasCropRect = false;
+
+    const card = document.getElementById("pasteCard");
+    const statusEl = document.getElementById("statusEl");
+    const canvasWrap = document.getElementById("canvasWrap");
+    const canvas = document.getElementById("imgCanvas");
+    const ctx = canvas.getContext("2d");
+    const applyCropBtn = document.getElementById("applyCropBtn");
+    const fullBtn = document.getElementById("fullBtn");
+    const clearBtn = document.getElementById("clearBtn");
+    const dimInfo = document.getElementById("dimInfo");
+
+    function setStatus(msg, isErr) {
+      statusEl.textContent = msg;
+      statusEl.className = isErr ? "status-msg err" : "status-msg";
+    }
+
+    function emitImage(dataUrl, mode) {
+      try {
+        sessionStorage.setItem("opv_paste_img_" + slotKey, dataUrl);
+      } catch (_) {}
+      sendToStreamlit("streamlit:setComponentValue", {
+        dataType: "json",
+        value: {
+          image_b64: dataUrl,
+          mode: mode || "full",
+          ts: Date.now()
+        }
+      });
+    }
+
+    function drawCanvas() {
+      if (!baseImg) return;
+      const maxW = Math.min(640, Math.max(280, card.clientWidth - 36));
+      const maxH = 260;
+      scaleRatio = Math.min(1.0, maxW / baseImg.width, maxH / baseImg.height);
+      canvas.width = Math.max(40, Math.round(baseImg.width * scaleRatio));
+      canvas.height = Math.max(40, Math.round(baseImg.height * scaleRatio));
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(baseImg, 0, 0, canvas.width, canvas.height);
+
+      if (hasCropRect) {
+        const rx = Math.min(startX, curX);
+        const ry = Math.min(startY, curY);
+        const rw = Math.abs(curX - startX);
+        const rh = Math.abs(curY - startY);
+        if (rw > 8 && rh > 8) {
+          ctx.fillStyle = "rgba(15, 23, 42, 0.32)";
+          ctx.fillRect(0, 0, canvas.width, ry);
+          ctx.fillRect(0, ry + rh, canvas.width, canvas.height - (ry + rh));
+          ctx.fillRect(0, ry, rx, rh);
+          ctx.fillRect(rx + rw, ry, canvas.width - (rx + rw), rh);
+          ctx.strokeStyle = "#0f766e";
+          ctx.lineWidth = 2;
+          ctx.setLineDash([5, 3]);
+          ctx.strokeRect(rx, ry, rw, rh);
+          ctx.setLineDash([]);
+        }
+      }
+      dimInfo.textContent = baseImg.width + " × " + baseImg.height + " px";
+      updateHeight();
+    }
+
+    function loadDataUrlIntoPreview(dataUrl, shouldEmit, modeLabel) {
+      const im = new Image();
+      im.onload = () => {
+        baseImg = im;
+        hasCropRect = false;
+        applyCropBtn.classList.remove("visible");
+        canvasWrap.classList.add("visible");
+        fullBtn.style.display = "inline-flex";
+        clearBtn.style.display = "inline-flex";
+        drawCanvas();
+        if (shouldEmit) {
+          setStatus("✅ 截图已载入并发送 OCSR 识别！", false);
+          emitImage(dataUrl, modeLabel || "full");
+        }
+      };
+      im.src = dataUrl;
+    }
+
+    function handleBlob(blob) {
+      if (!blob) return;
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        loadDataUrlIntoPreview(ev.target.result, true, "full");
+      };
+      reader.readAsDataURL(blob);
+    }
+
+    // 1. Direct Ctrl+V paste listener
+    window.addEventListener("paste", (e) => {
+      const items = (e.clipboardData || window.clipboardData || {}).items || [];
+      for (let i = 0; i < items.length; i++) {
+        if (items[i].type && items[i].type.indexOf("image") !== -1) {
+          handleBlob(items[i].getAsFile());
+          e.preventDefault();
+          return;
+        }
+      }
+      setStatus("⚠️ 剪贴板中未检测到图片（请先截图再按 Ctrl+V）", true);
+    });
+
+    card.addEventListener("click", () => card.classList.add("focused"));
+    card.addEventListener("blur", () => card.classList.remove("focused"));
+
+    // 2. 1-Click Clipboard API button
+    document.getElementById("clipBtn").addEventListener("click", async (e) => {
+      e.stopPropagation();
+      card.focus();
+      if (!navigator.clipboard || !navigator.clipboard.read) {
+        setStatus("当前浏览器限制直接读取，请直接按键盘 Ctrl+V 粘贴！", true);
+        return;
+      }
+      try {
+        const clipItems = await navigator.clipboard.read();
+        for (const item of clipItems) {
+          const imgType = item.types.find(t => t.startsWith("image/"));
+          if (imgType) {
+            const blob = await item.getType(imgType);
+            handleBlob(blob);
+            return;
+          }
+        }
+        setStatus("⚠️ 剪贴板中暂无截图，请先截图后再试", true);
+      } catch (err) {
+        setStatus("请直接在此框内按键盘 Ctrl+V (或 Cmd+V) 粘贴截图！", false);
+      }
+    });
+
+    // 3. File upload & Drag-and-Drop
+    const fileInput = document.getElementById("fileInput");
+    document.getElementById("uploadBtn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      fileInput.click();
+    });
+    fileInput.addEventListener("change", (e) => {
+      if (e.target.files && e.target.files[0]) handleBlob(e.target.files[0]);
+    });
+
+    card.addEventListener("dragover", (e) => { e.preventDefault(); card.classList.add("dragover"); });
+    card.addEventListener("dragleave", () => card.classList.remove("dragover"));
+    card.addEventListener("drop", (e) => {
+      e.preventDefault();
+      card.classList.remove("dragover");
+      if (e.dataTransfer.files && e.dataTransfer.files[0]) handleBlob(e.dataTransfer.files[0]);
+    });
+
+    // 4. Interactive Canvas Mouse Crop
+    function getCanvasCoords(e) {
+      const rect = canvas.getBoundingClientRect();
+      const sx = canvas.width / Math.max(1, rect.width);
+      const sy = canvas.height / Math.max(1, rect.height);
+      return {
+        x: Math.max(0, Math.min(canvas.width, (e.clientX - rect.left) * sx)),
+        y: Math.max(0, Math.min(canvas.height, (e.clientY - rect.top) * sy))
+      };
+    }
+
+    canvas.addEventListener("mousedown", (e) => {
+      if (!baseImg) return;
+      const pt = getCanvasCoords(e);
+      isDragging = true;
+      startX = curX = pt.x;
+      startY = curY = pt.y;
+      hasCropRect = true;
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (!isDragging || !baseImg) return;
+      const pt = getCanvasCoords(e);
+      curX = pt.x;
+      curY = pt.y;
+      drawCanvas();
+    });
+    window.addEventListener("mouseup", () => {
+      if (!isDragging) return;
+      isDragging = false;
+      const rw = Math.abs(curX - startX);
+      const rh = Math.abs(curY - startY);
+      if (rw > 12 && rh > 12) {
+        applyCropBtn.classList.add("visible");
+        setStatus("✂️ 已框选局部区域，点击【仅识别框选分子区域】即可识别！", false);
+      } else {
+        hasCropRect = false;
+        applyCropBtn.classList.remove("visible");
+        drawCanvas();
+      }
+      updateHeight();
+    });
+
+    applyCropBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!baseImg || !hasCropRect) return;
+      const rx = Math.round(Math.min(startX, curX) / scaleRatio);
+      const ry = Math.round(Math.min(startY, curY) / scaleRatio);
+      const rw = Math.max(16, Math.round(Math.abs(curX - startX) / scaleRatio));
+      const rh = Math.max(16, Math.round(Math.abs(curY - startY) / scaleRatio));
+      const off = document.createElement("canvas");
+      off.width = rw;
+      off.height = rh;
+      off.getContext("2d").drawImage(baseImg, rx, ry, rw, rh, 0, 0, rw, rh);
+      const croppedUrl = off.toDataURL("image/png");
+      setStatus("✅ 已裁剪框选分子并重新识别！", false);
+      emitImage(croppedUrl, "crop");
+    });
+
+    fullBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!baseImg) return;
+      hasCropRect = false;
+      applyCropBtn.classList.remove("visible");
+      drawCanvas();
+      const off = document.createElement("canvas");
+      off.width = baseImg.width;
+      off.height = baseImg.height;
+      off.getContext("2d").drawImage(baseImg, 0, 0);
+      setStatus("🔄 已恢复识别完整原图！", false);
+      emitImage(off.toDataURL("image/png"), "full");
+    });
+
+    clearBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      baseImg = null;
+      hasCropRect = false;
+      canvasWrap.classList.remove("visible");
+      applyCropBtn.classList.remove("visible");
+      fullBtn.style.display = "none";
+      clearBtn.style.display = "none";
+      fileInput.value = "";
+      try { sessionStorage.removeItem("opv_paste_img_" + slotKey); } catch (_) {}
+      setStatus("点击此区域后按 Ctrl+V 即可粘贴截图", false);
+      sendToStreamlit("streamlit:setComponentValue", { dataType: "json", value: null });
+      updateHeight();
+    });
+
+    let initialized = false;
+    window.addEventListener("message", (event) => {
+      if (!event.data || event.data.type !== "streamlit:render") return;
+      const args = event.data.args || {};
+      slotKey = args.slot_key || "acceptor";
+      if (args.title) document.getElementById("titleEl").textContent = "📸 " + args.title;
+      if (args.accent_color) document.documentElement.style.setProperty("--accent", args.accent_color);
+      if (!initialized) {
+        initialized = true;
+        try {
+          const cached = sessionStorage.getItem("opv_paste_img_" + slotKey);
+          if (cached) loadDataUrlIntoPreview(cached, false, "full");
+        } catch (_) {}
+      }
+      updateHeight();
+    });
+
+    sendToStreamlit("streamlit:componentReady", { apiVersion: 1 });
+    setTimeout(updateHeight, 60);
+  </script>
+</body>
+</html>

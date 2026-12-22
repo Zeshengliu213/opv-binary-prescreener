@@ -29,18 +29,20 @@ from sklearn.ensemble import ExtraTreesRegressor
 from sklearn.linear_model import RidgeCV
 from sklearn.preprocessing import RobustScaler
 
+from crystal_solubility_physics import compute_crystal_solubility_descriptors
+from hole_transfer_physics import compute_acceptor_ht_pocket_descriptors
 from morphology_thermodynamics import (
     compute_pair_thermodynamic_morphology,
     extract_molecule_thermodynamic_morphology,
 )
 
 st.set_page_config(
-    page_title="OPV Binary Prescreener (v5 Physics + OCSR)",
+    page_title="OPV Binary Prescreener (V8 Dual-Gate Pure Physics + OCSR)",
     page_icon="☀️",
     layout="wide",
 )
 
-DATA_NPZ = Path(__file__).resolve().parent / "train_data_v5_phys.npz"
+DATA_NPZ = Path(__file__).resolve().parent / "train_data_v8_phys.npz"
 DECIMER_UPLOAD_URL = "https://api.naturalproducts.net/latest/ocsr/process-upload"
 
 PATT_CN = Chem.MolFromSmarts("C#N")
@@ -239,7 +241,7 @@ def _fit_qm_delta_surrogate(
     }
 
 
-@st.cache_resource(show_spinner="Initializing v5 Pure-Physics (236-D) + Substituent QM Perturbation Ensemble (~6 s)...")
+@st.cache_resource(show_spinner="Initializing V8 Dual-Gate Pure-Physics (267-D, N=3,692) + Substituent QM Perturbation Ensemble (~8 s)...")
 def load_and_train_v5_models() -> Dict:
     data = np.load(DATA_NPZ, allow_pickle=True)
     phys_cols = [str(c) for c in data["phys_cols"].tolist()]
@@ -699,6 +701,26 @@ def _build_full_feature_vector(
         if "SQ_Jsc_AM15G_exact_mAcm2" in c2i:
             phys_vec[c2i["SQ_Jsc_AM15G_exact_mAcm2"]] = float(np.interp(np.clip(eg_sol, 0.50, 3.50), _AM15G_EG, _AM15G_JSC))
 
+    # Populate live V8 crystal-solubility & hole-transfer descriptors for unseen pairs
+    try:
+        a_cryst = compute_crystal_solubility_descriptors(
+            a_smi,
+            dipole_D=float(phys_vec[c2i["A_boltz_dipole_D"]]) if "A_boltz_dipole_D" in c2i else float("nan"),
+            q_zz_au=float(phys_vec[c2i["A_Q_zz_au"]]) if "A_Q_zz_au" in c2i else float("nan"),
+            is_polymer=False,
+        )
+        for k, v in a_cryst.items():
+            ck = f"A_{k}"
+            if ck in c2i and np.isfinite(v):
+                phys_vec[c2i[ck]] = float(v)
+        a_ht = compute_acceptor_ht_pocket_descriptors(a_smi)
+        for k, v in a_ht.items():
+            ck = f"A_{k}"
+            if ck in c2i and np.isfinite(v):
+                phys_vec[c2i[ck]] = float(v)
+    except Exception:
+        pass
+
     X_full = phys_vec.reshape(1, -1).astype(np.float32)
 
     a_lumo_val = float(phys_vec[c2i["A_xtb_LUMO_eV"]]) if "A_xtb_LUMO_eV" in c2i else -9.25
@@ -753,11 +775,11 @@ if "last_d_file_id" not in st.session_state:
 if "last_a_file_id" not in st.session_state:
     st.session_state["last_a_file_id"] = None
 
-st.title("☀️ OPV Binary Solar Cell Prescreener (`v5` Full Physics + Stark-Marcus FF + Image OCSR)")
+st.title("☀️ OPV Binary Solar Cell Prescreener (`V8` Dual-Gate Pure Physics + Image OCSR)")
 st.markdown(
     "Upload **Donor / Acceptor chemical structure images (`.png` / `.jpg`)** or enter SMILES to predict "
     "`PCE`, `Voc`, `Jsc`, `FF`, applicability domain, and full-sidechain morphology diagnostics using our "
-    "**236-D `v5` Pure-Physics (Quantum + Stark-Marcus FF + Morphology, zero Morgan-FP leakage)** ensemble trained on **1,944** clean binary NFA devices."
+    "**267-D `V8` Dual-Gate Pure-Physics (Yalkowsky Crystal-Solubility + Hole-Transfer + Stark-Marcus FF + Morphology, zero Morgan-FP leakage)** ensemble trained on **3,692** clean binary NFA devices."
 )
 
 top_c1, top_c2 = st.columns([2, 1])

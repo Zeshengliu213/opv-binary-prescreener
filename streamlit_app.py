@@ -296,8 +296,8 @@ def load_and_train_v5_models() -> Dict:
     frontier_models = {}
     for tname, y in targets.items():
         m_lgb = lgb.LGBMRegressor(
-            n_estimators=320,
-            learning_rate=0.04,
+            n_estimators=220,
+            learning_rate=0.05,
             num_leaves=27,
             max_depth=7,
             subsample=0.85,
@@ -308,14 +308,15 @@ def load_and_train_v5_models() -> Dict:
             monotone_constraints=mono_voc if tname == "Voc_V" else None,
             random_state=42,
             verbose=-1,
-            n_jobs=-1,
+            n_jobs=1,
         ).fit(X_full, y)
         m_et = ExtraTreesRegressor(
-            n_estimators=160,
-            max_features=0.55,
-            min_samples_leaf=2,
+            n_estimators=60,
+            max_features=0.30,
+            max_depth=18,
+            min_samples_leaf=3,
             random_state=42,
-            n_jobs=-1,
+            n_jobs=1,
         ).fit(X_full, y)
         mean_models[tname] = (m_lgb, m_et)
 
@@ -323,8 +324,8 @@ def load_and_train_v5_models() -> Dict:
             q_lgb = lgb.LGBMRegressor(
                 objective="quantile",
                 alpha=0.88,
-                n_estimators=260,
-                learning_rate=0.04,
+                n_estimators=180,
+                learning_rate=0.05,
                 num_leaves=23,
                 max_depth=6,
                 subsample=0.85,
@@ -332,7 +333,7 @@ def load_and_train_v5_models() -> Dict:
                 min_child_samples=12,
                 random_state=142,
                 verbose=-1,
-                n_jobs=-1,
+                n_jobs=1,
             ).fit(X_full, y, sample_weight=w_lds)
             frontier_models[tname] = q_lgb
 

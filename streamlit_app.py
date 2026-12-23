@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""OPV Binary Solar Cell Prescreener & Photophysics Workbench (V9.0).
+"""OPV Binary Solar Cell Prescreener & Photophysics Workbench (V9.1).
 
 Major Interactive Upgrades:
   1. Donor Name & Alias Search across 806+ library donors + 1-click hot benchmark donor chips
@@ -50,6 +50,7 @@ import streamlit as st
 from crystal_solubility_physics import compute_crystal_solubility_descriptors
 from external_solubility_physics import predict_portable_chcl3_cb_solubility
 from hole_transfer_physics import compute_acceptor_ht_pocket_descriptors
+from live_xtb_engine import compute_live_gfn2_xtb_descriptors, ensure_xtb_binary
 from structural_cliff_physics import compute_monomer_structural_cliff_descriptors
 from molecule_catalog import (
     AUTO_DONOR_OPTION,
@@ -79,7 +80,7 @@ from physics_charts import (
 )
 
 st.set_page_config(
-    page_title="OPV 二元有机光伏智能初筛与光物理工作台 (V9.0)",
+    page_title="OPV 二元有机光伏智能初筛与光物理工作台 (V9.1 · Live GFN2-xTB)",
     page_icon="☀️",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -755,10 +756,12 @@ def _featurize_single_cloud_mol(
     exact_idx: Optional[int],
     is_polymer: bool,
     need_thermo_on_exact: bool = False,
+    use_live_xtb: bool = True,
+    xtb_mode: str = "standard",
 ) -> Tuple[np.ndarray, float, str, str, float, Optional[Dict[str, float]]]:
     if exact_idx is not None:
         thermo = _cached_mol_thermo(smi, is_polymer) if need_thermo_on_exact else None
-        return lib_phys[exact_idx].copy(), 1.0, lib_names[exact_idx], "量子特征库精确命中", 0.0, thermo
+        return lib_phys[exact_idx].copy(), 1.0, lib_names[exact_idx], "量子特征库精确命中 (预计算 3D GFN2-xTB)", 0.0, thermo
 
     inter = lib_fp @ query_fp
     union = lib_fp.sum(axis=1) + query_fp.sum() - inter
@@ -771,6 +774,7 @@ def _featurize_single_cloud_mol(
 
     vec = (weights[:, None] * lib_phys[top_k]).sum(axis=0).astype(np.float32)
     local_idx = {c[len(prefix):]: i for i, c in enumerate(col_names)}
+    anchor_lumo = float(vec[local_idx["xtb_LUMO_eV"]]) if "xtb_LUMO_eV" in local_idx else -9.25
 
     cliff_d = compute_monomer_structural_cliff_descriptors(smi, is_polymer=is_polymer)
     for k_c, v_c in cliff_d.items():
@@ -800,6 +804,42 @@ def _featurize_single_cloud_mol(
 
     if "xtb_HOMO_eV" in local_idx and "xtb_LUMO_eV" in local_idx and "xtb_HL_gap_eV" in local_idx:
         vec[local_idx["xtb_HL_gap_eV"]] = max(0.25, vec[local_idx["xtb_LUMO_eV"]] - vec[local_idx["xtb_HOMO_eV"]])
+
+    src_label = f"ΔQM 取代基微扰 + 实时热力学计算 (锚点: {nearest_name})"
+    if use_live_xtb:
+        surrogate_hl = float(vec[local_idx["xtb_HL_gap_eV"]]) if "xtb_HL_gap_eV" in local_idx else 1.05
+        xtb_res = compute_live_gfn2_xtb_descriptors(smi, is_polymer=is_polymer, opt_mode=xtb_mode)
+        if xtb_res.get("ok"):
+            live_qm_keys = (
+                "xtb_HOMO_eV", "xtb_LUMO_eV", "xtb_HL_gap_eV",
+                "xtb_IP_solid_eV", "xtb_EA_solid_eV",
+                "boltz_dipole_D", "Q_zz_au", "Q_aniso_au",
+                "alpha_iso_au", "alpha_per_heavy_au",
+                "planarity_rmsd_A", "lock_backbone_aspect", "lock_esp_span_eV",
+                "esp_mpi_eV", "esp_max_eV", "esp_min_eV", "esp_span_eV",
+                "esp_var_tot_eV2", "esp_balance_nu",
+            )
+            for k_live in live_qm_keys:
+                if k_live in local_idx and k_live in xtb_res and np.isfinite(xtb_res[k_live]):
+                    vec[local_idx[k_live]] = float(xtb_res[k_live])
+
+            if "E_g_opt_eV" in local_idx and "xtb_HL_gap_eV" in xtb_res:
+                d_hl_live = float(np.clip(float(xtb_res["xtb_HL_gap_eV"]) - surrogate_hl, -0.45, 0.55))
+                cur_eg = float(vec[local_idx["E_g_opt_eV"]])
+                if cur_eg > 2.05:
+                    vec[local_idx["E_g_opt_eV"]] = float(np.clip(cur_eg + 0.58 * d_hl_live, 2.08, 4.20))
+                else:
+                    vec[local_idx["E_g_opt_eV"]] = float(np.clip(cur_eg + 0.40 * d_hl_live, 1.12, 2.02))
+
+            if "xtb_LUMO_eV" in xtb_res and np.isfinite(xtb_res["xtb_LUMO_eV"]):
+                lumo_shift_from_anchor = float(xtb_res["xtb_LUMO_eV"]) - anchor_lumo
+
+            src_label = (
+                f"⚡ 实时 3D GFN2-xTB + ALPB(CHCl₃) 量子实算 "
+                f"(xtb {xtb_res.get('xtb_version', '6.x')}, 截断核 {xtb_res.get('trunc_atoms', 0)} 原子, {xtb_res.get('elapsed_s', 0.0):.1f}s)"
+            )
+        else:
+            src_label = f"ΔQM 代理回退 (xTB 未命中: {str(xtb_res.get('error', ''))[:36]} · 锚点: {nearest_name})"
 
     qm_props = {
         "boltz_dipole_D": float(vec[local_idx["boltz_dipole_D"]]) if "boltz_dipole_D" in local_idx else float("nan"),
@@ -853,7 +893,7 @@ def _featurize_single_cloud_mol(
         vec,
         max_sim,
         nearest_name,
-        f"ΔQM 取代基微扰 + 实时热力学计算 (锚点: {nearest_name})",
+        src_label,
         lumo_shift_from_anchor,
         thermo,
     )
@@ -1044,8 +1084,10 @@ def build_feature_vector_and_predict(
     a_mol: Chem.Mol,
     state: Dict,
     compute_3d_guard: bool = True,
+    use_live_xtb: bool = True,
+    xtb_mode: str = "standard",
 ) -> Dict[str, Any]:
-    """Assemble full 267-D V8 physics vector (with live V7 solubility & V8 hole-transfer cross-terms) and predict all 3 regimes."""
+    """Assemble full 292-D V9.1 physics vector (with optional live 3D GFN2-xTB + ALPB(CHCl3)) and predict all 3 regimes."""
     d_smi = Chem.MolToSmiles(d_mol, canonical=True, isomericSmiles=True)
     a_smi = Chem.MolToSmiles(a_mol, canonical=True, isomericSmiles=True)
     d_fl = Chem.MolToSmiles(d_mol, canonical=True, isomericSmiles=False)
@@ -1064,11 +1106,13 @@ def build_feature_vector_and_predict(
         d_mol, d_smi, fd, state["u_d_fp"], state["u_d_phys"], state["u_d_names"],
         state["d_col_names"], "D_", state["qm_delta_d"], d_exact, is_polymer=is_d_poly,
         need_thermo_on_exact=(not exact_pair_hit),
+        use_live_xtb=use_live_xtb, xtb_mode=xtb_mode,
     )
     a_phys, a_sim, a_near, a_src, a_lumo_delta, a_thermo = _featurize_single_cloud_mol(
         a_mol, a_smi, fa, state["u_a_fp"], state["u_a_phys"], state["u_a_names"],
         state["a_col_names"], "A_", state["qm_delta_a"], a_exact, is_polymer=is_a_poly,
         need_thermo_on_exact=(not exact_pair_hit),
+        use_live_xtb=use_live_xtb, xtb_mode=xtb_mode,
     )
 
     if exact_pair_hit:
@@ -1287,11 +1331,15 @@ def build_feature_vector_and_predict(
     a_brk_conj = _g("A_cliff_broken_ewg_conjugation", 0.0)
     a_ext_poly = _g("A_cliff_extended_polyene_linker", 0.0)
     a_ic_blk = _g("A_cliff_ic_dangling_steric_heavy", 0.0)
+    a_ic_asym = _g("A_cliff_ic_outer_asymmetry", 0.0)
+    # Asymmetric single-endgroup substitution (e.g. ETPE: one TPE-IC + one free IC-2F)
+    # preserves end-group pi-pi percolation via the unobstructed IC terminus.
+    a_ic_eff_blk = max(0.0, a_ic_blk - a_ic_asym)
 
     t_ewg = 0.14 if (a_has_ewg < 0.5 and a_lumo > -9.05) else 1.0
     t_brk = 0.38 if a_brk_conj >= 1.0 else 1.0
     t_poly = 1.0 / (1.0 + 0.80 * a_ext_poly) if a_ext_poly >= 1.0 else 1.0
-    t_ic_blk = float(np.clip(1.0 / (1.0 + 0.055 * max(0.0, a_ic_blk - 13.0) ** 1.35), 0.25, 1.0))
+    t_ic_blk = float(np.clip(1.0 / (1.0 + 0.055 * max(0.0, a_ic_eff_blk - 13.0) ** 1.35), 0.25, 1.0))
     T_struct = float(t_ewg * t_brk * t_poly * t_ic_blk)
 
     dE_HT = float(a_ip_val - d_ip_val)
@@ -1575,12 +1623,13 @@ def screen_complementary_partners(
     fixed_role: str,
     state: Dict,
     regime_key: str,
+    use_live_xtb: bool = True,
 ) -> pd.DataFrame:
     """Screen Top-16 benchmark Donors (against current Acceptor) or Top-15 Acceptors (against current Donor)."""
     cat = state["catalog"]
     rows = []
     if fixed_role == "acceptor":
-        # Precompute 3D acceptor guard once so 16 donor evaluations take ~0.12 s!
+        # Live GFN2-xTB on `fixed_mol` is LRU-cached, so running 16 known library donors runs xTB at most once!
         c2i = state["col_to_idx"]
         cand_names = LEADERBOARD_DONORS
         alias_map = cat["donor_alias_map"]
@@ -1594,7 +1643,9 @@ def screen_complementary_partners(
             dm = Chem.MolFromSmiles(smi)
             if dm is None:
                 continue
-            res = build_feature_vector_and_predict(dm, fixed_mol, state, compute_3d_guard=(cached_guard is None))
+            res = build_feature_vector_and_predict(
+                dm, fixed_mol, state, compute_3d_guard=(cached_guard is None), use_live_xtb=use_live_xtb
+            )
             if cached_guard is None:
                 cached_guard = res["guard"]
             rg = res["regimes"][regime_key]
@@ -1629,7 +1680,9 @@ def screen_complementary_partners(
             am = Chem.MolFromSmiles(smi)
             if am is None:
                 continue
-            res = build_feature_vector_and_predict(fixed_mol, am, state, compute_3d_guard=False)
+            res = build_feature_vector_and_predict(
+                fixed_mol, am, state, compute_3d_guard=False, use_live_xtb=use_live_xtb
+            )
             rg = res["regimes"][regime_key]
             rg_std = res["regimes"]["standard"]
             pv = res["phys_vec"]
@@ -1742,11 +1795,11 @@ def _run_demo_acceptor_screenshot(mol_name: str, colored: bool = False) -> None:
 st.markdown(
     """
     <div class="hero-box">
-      <div class="hero-title">☀️ OPV 二元有机太阳能电池智能初筛与光物理工作台 (V9.0)</div>
+      <div class="hero-title">☀️ OPV 二元有机太阳能电池智能初筛与光物理工作台 (V9.1 · Live GFN2-xTB)</div>
       <div class="hero-sub">
         <b>给体直接搜名字</b>（内置 806+ 给体与别名如 <code>PM6 / PBDB-T-2F / D18 / PTQ10 / PCE10</code>，或一键自动匹配最佳给体） ·
         <b>受体直接 Ctrl+V 粘贴论文截图</b>（支持彩色底纹自动去除与多分子框选裁剪） ·
-        基于 <b>3,692</b> 组真实二元实验器件训练的 <b>292 维 V9.0 搭档去混杂多门控纯物理量子引擎</b>（零指纹泄漏），输出 J–V 曲线、固态能级对齐、序数梯队概率 <code>P(≥14%)</code>、五大物理失活门控诊断、最佳搭档榜与端基虚拟衍生扫描。
+        <b>库外新分子自动运行实时 3D <code>GFN2-xTB + ALPB(CHCl₃)</code> 半经验量子化学计算</b>（与 <b>3,692</b> 组真实器件的 <b>292 维 V9 纯物理去偏多门控引擎</b>无缝耦合）。
       </div>
     </div>
     """,
@@ -1764,10 +1817,21 @@ with ctrl_c1:
         ],
         horizontal=True,
     )
+    use_live_xtb = st.toggle(
+        "⚡ 对库外新分子启用实时 3D GFN2-xTB + ALPB(CHCl₃) 量子化学精算（首次计算约 3–7 秒，自动缓存；关闭则使用毫秒级 ΔQM 代理）",
+        value=True,
+        key="toggle_live_xtb",
+    )
 with ctrl_c2:
+    _xtb_probe = ensure_xtb_binary(auto_download=False)
+    _xtb_tag = (
+        f"⚡ 实时 `xtb {_xtb_probe['version']}` 已就绪"
+        if _xtb_probe.get("available")
+        else "☁️ 首次输入新分子自动拉取官方静态 `xtb`"
+    )
     st.info(
-        f"📊 **引擎状态**：`V8 Dual-Gate Pure-Physics` 就绪 · "
-        f"`{len(catalog['donors'])}` 种给体 / `{len(catalog['acceptors'])}` 种受体 / `{state['n_train']}` 组实验参照"
+        f"📊 **引擎状态**：`V9.1 Pure-Physics` 就绪 · {_xtb_tag} · "
+        f"`{len(catalog['donors'])}` 给体 / `{len(catalog['acceptors'])}` 受体 / `{state['n_train']}` 实验器件"
     )
 
 regime_key = (
@@ -1978,7 +2042,13 @@ if a_mol is None:
     st.error("❌ 当前受体 SMILES 无法解析，请重新粘贴清晰单分子截图、在预览框中框选单个分子区域，或检查 SMILES 括号与价态。")
     st.stop()
 
-partner_df_donors = screen_complementary_partners(a_mol, "acceptor", state, regime_key)
+a_fl_check = Chem.MolToSmiles(a_mol, canonical=True, isomericSmiles=False)
+is_unseen_acc = a_fl_check not in state["a_flat_to_i"]
+if use_live_xtb and is_unseen_acc:
+    with st.spinner("⚛️ 检测到库外新受体：正在执行智能烷基截断 + GFN-FF 二面角预弛豫 + 实时 3D GFN2-xTB 几何优化与 ALPB(CHCl₃) 静电势实算..."):
+        partner_df_donors = screen_complementary_partners(a_mol, "acceptor", state, regime_key, use_live_xtb=True)
+else:
+    partner_df_donors = screen_complementary_partners(a_mol, "acceptor", state, regime_key, use_live_xtb=use_live_xtb)
 
 if is_auto_donor and not partner_df_donors.empty:
     best_row = partner_df_donors.iloc[0]
@@ -2015,9 +2085,15 @@ with in_col2:
     )
 
 # ==============================================================================
-# Run Full 267-D V8 Dual-Gate Physics Inference
+# Run Full 292-D V9.1 Multi-Gate + Live GFN2-xTB Physics Inference
 # ==============================================================================
-pred = build_feature_vector_and_predict(d_mol, a_mol, state, compute_3d_guard=True)
+d_fl_check = Chem.MolToSmiles(d_mol, canonical=True, isomericSmiles=False)
+is_unseen_don = d_fl_check not in state["d_flat_to_i"]
+if use_live_xtb and is_unseen_don:
+    with st.spinner("⚛️ 检测到库外自定义给体：正在运行实时 3D GFN2-xTB + ALPB(CHCl₃) 量子实算..."):
+        pred = build_feature_vector_and_predict(d_mol, a_mol, state, compute_3d_guard=True, use_live_xtb=True)
+else:
+    pred = build_feature_vector_and_predict(d_mol, a_mol, state, compute_3d_guard=True, use_live_xtb=use_live_xtb)
 rg_act = pred["regimes"][regime_key]
 rg_mod = pred["regimes"]["modern"]
 rg_std = pred["regimes"]["standard"]
@@ -2041,6 +2117,7 @@ st.markdown(
     f"<span style='color:{tier_color};'>{tier_text}</span>{ord_tag}{auto_tag}",
     unsafe_allow_html=True,
 )
+st.caption(f"🔬 **量子电子特征源** — **给体**：{mi['d_src']} ｜ **受体**：{mi['a_src']}")
 
 m1, m2, m3, m4, m5, m6 = st.columns(6)
 m1.metric("预测光电转换效率 PCE", f"{pce_val:.2f}%", f"置信区间 {lo_ci:.1f}% – {hi_ci:.1f}%")
@@ -2172,7 +2249,7 @@ with tab1:
         p_col = "互补基准给体"
         act_p = active_donor_name
     else:
-        df_acc_rank = screen_complementary_partners(d_mol, "donor", state, regime_key)
+        df_acc_rank = screen_complementary_partners(d_mol, "donor", state, regime_key, use_live_xtb=use_live_xtb)
         df_show = df_acc_rank.drop(columns=["_smiles"], errors="ignore")
         p_col = "互补基准受体"
         act_p = active_acc_name
@@ -2231,6 +2308,11 @@ with tab3:
     if len(analogs) <= 1:
         st.info("当前受体未检测到标准 IC 茚满酮端基骨架（例如富勒烯、绕丹宁或萘酰亚胺骨架），无需进行 IC 端基衍生扫描。")
     else:
+        use_xtb_analogs = st.checkbox(
+            "⚡ 对全部端基衍生变体启用快速 3D GFN2-xTB 量子实算（约 10–18 秒；未勾选时使用毫秒级 ΔQM 微扰）",
+            value=False,
+            key="chk_live_xtb_analogs",
+        )
         c2i = state["col_to_idx"]
         ana_rows = []
         ana_svgs = []
@@ -2238,7 +2320,9 @@ with tab3:
             m_var = Chem.MolFromSmiles(item["smiles"])
             if m_var is None:
                 continue
-            r_var = build_feature_vector_and_predict(d_mol, m_var, state, compute_3d_guard=False)
+            r_var = build_feature_vector_and_predict(
+                d_mol, m_var, state, compute_3d_guard=False, use_live_xtb=use_xtb_analogs, xtb_mode="fast"
+            )
             rg_v = r_var["regimes"][regime_key]
             ea_v = r_var["energy_alignment"]
             ana_rows.append({
@@ -2418,6 +2502,11 @@ with tab5:
     with b_col2:
         batch_csv = st.file_uploader("或上传候选受体 CSV 文件（含 `smiles` 列，可选 `name` 列）：", type=["csv"], key="batch_csv_up")
 
+    use_xtb_batch = st.checkbox(
+        "⚡ 对批量列表中的库外新分子启用快速 3D GFN2-xTB 实算（适合 ≤15 个新分子精筛；库内分子自动毫秒命中）",
+        value=False,
+        key="chk_live_xtb_batch",
+    )
     if st.button("🚀 运行批量高通量排序初筛", type="primary"):
         items_to_run: List[Tuple[str, str]] = []
         if batch_csv is not None:
@@ -2447,7 +2536,9 @@ with tab5:
             m_cand = Chem.MolFromSmiles(res_smi or raw_q)
             if m_cand is None:
                 continue
-            r_b = build_feature_vector_and_predict(d_mol, m_cand, state, compute_3d_guard=False)
+            r_b = build_feature_vector_and_predict(
+                d_mol, m_cand, state, compute_3d_guard=False, use_live_xtb=use_xtb_batch, xtb_mode="fast"
+            )
             rg_b = r_b["regimes"][regime_key]
             gd_b = r_b["guard"]
             ord_b = r_b["ordinal"]
@@ -2481,7 +2572,7 @@ with tab5:
             )
 
 st.caption(
-    f"OPV Binary Solar Cell Prescreener (`V9.0` Partner-Deconfounded Multi-Gate & Structural-Cliff Pure-Physics Workbench) · "
+    f"OPV Binary Solar Cell Prescreener (`V9.1` Live 3D GFN2-xTB + Partner-Deconfounded Multi-Gate Pure-Physics Workbench) · "
     f"基于 {state['n_train']} 组清洗后真实非短路二元有机光伏实验器件训练 (5-Fold Unseen-Acceptor Murcko Scaffold CV: "
     f"Star-Donor 低效受体误判 ≥14% 假阳性率由 16.2% 降至 0.0%，≥18% 冠军召回率 90.6%，Spearman = 0.77)。"
 )

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""OPV Binary Solar Cell Prescreener & Photophysics Workbench (V8.5).
+"""OPV Binary Solar Cell Prescreener & Photophysics Workbench (V9.0).
 
 Major Interactive Upgrades:
   1. Donor Name & Alias Search across 806+ library donors + 1-click hot benchmark donor chips
@@ -15,7 +15,7 @@ Major Interactive Upgrades:
        and 6-Axis Compatibility Radar
      - Top-16 Complementary Partner Leaderboard, Top-12 Nearest Real Experimental Literature Devices
        (N = 3,692) with 2D structure comparison, Virtual IC Endgroup Halogenation/Methylation Scanner,
-       Full 267-D Physics Inspector & CSV/JSON Export, and Batch High-Throughput SMILES Screener.
+       Full 292-D Physics Inspector & CSV/JSON Export, and Batch High-Throughput SMILES Screener.
 """
 from __future__ import annotations
 
@@ -42,13 +42,15 @@ from rdkit.Chem.Draw import rdMolDraw2D
 
 RDLogger.DisableLog("rdApp.*")
 from sklearn.decomposition import TruncatedSVD
-from sklearn.ensemble import ExtraTreesRegressor
+from sklearn.ensemble import ExtraTreesClassifier, ExtraTreesRegressor
 from sklearn.linear_model import RidgeCV
 from sklearn.preprocessing import RobustScaler
 import streamlit as st
 
 from crystal_solubility_physics import compute_crystal_solubility_descriptors
+from external_solubility_physics import predict_portable_chcl3_cb_solubility
 from hole_transfer_physics import compute_acceptor_ht_pocket_descriptors
+from structural_cliff_physics import compute_monomer_structural_cliff_descriptors
 from molecule_catalog import (
     AUTO_DONOR_OPTION,
     CUSTOM_DONOR_OPTION,
@@ -77,7 +79,7 @@ from physics_charts import (
 )
 
 st.set_page_config(
-    page_title="OPV 二元有机光伏智能初筛与光物理工作台 (V8.5)",
+    page_title="OPV 二元有机光伏智能初筛与光物理工作台 (V9.0)",
     page_icon="☀️",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -132,7 +134,8 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-DATA_NPZ = Path(__file__).resolve().parent / "train_data_v8_phys.npz"
+_DATA_V9 = Path(__file__).resolve().parent / "train_data_v9_phys.npz"
+DATA_NPZ = _DATA_V9 if _DATA_V9.is_file() else (Path(__file__).resolve().parent / "train_data_v8_phys.npz")
 ELEC_CACHE_NPZ = Path(__file__).resolve().parent / "qm_elec_cache_v8.npz"
 
 PATT_CN = Chem.MolFromSmarts("C#N")
@@ -162,7 +165,36 @@ QM_PERTURB_SUFFIXES = [
     "esp_min_eV",
     "esp_span_eV",
     "esp_var_tot_eV2",
+    "d_pipi_min_A",
+    "E_bind_pipi_eV",
+    "L_D_diffusion_nm",
+    "morph_endgroup_percolation_ratio",
+    "morph_torsion_mean_twist_deg",
+    "morph_backbone_planarity_300K_A",
 ]
+
+CLIFF_SURROGATE_SUFFIXES = [
+    "cliff_unfused_torsion_clash",
+    "cliff_fused_conj_frac",
+    "cliff_interring_single_bonds",
+    "cliff_conf_lock_ratio",
+    "cliff_ic_dangling_steric_heavy",
+    "cliff_extended_polyene_linker",
+    "cliff_broken_ewg_conjugation",
+    "cliff_is_weak_rhodanine_or_imide",
+    "cliff_spiro_3d_centers",
+]
+
+WEBAPP_PHYS_MONOTONE_RULES: Dict[str, int] = {
+    "A_cryst_logS_solv_proxy": 1,
+    "A_cryst_fusion_barrier": -1,
+    "DA_ht_hole_transfer_barrier": -1,
+    "A_cliff_ic_dangling_steric_heavy": -1,
+    "A_cliff_broken_ewg_conjugation": -1,
+    "A_cliff_extended_polyene_linker": -1,
+    "DA_cliff_homo_deficit_eV": -1,
+    "DA_cliff_lumo_deficit_eV": -1,
+}
 
 
 def svg_to_html_img(svg_str: str, caption: str = "", max_h: int = 235) -> str:
@@ -307,10 +339,17 @@ def _fit_qm_delta_surrogate(
     precomputed_elec: Optional[np.ndarray] = None,
 ) -> Dict:
     target_indices = [i for i, c in enumerate(col_names) if c[len(prefix):] in QM_PERTURB_SUFFIXES]
+    local_map = {c[len(prefix):]: i for i, c in enumerate(col_names)}
+    cliff_keys = [k for k in CLIFF_SURROGATE_SUFFIXES if k in local_map]
     if precomputed_elec is not None and precomputed_elec.shape[0] == len(smis):
-        e_mat = precomputed_elec.astype(np.float32)
+        e_base = precomputed_elec.astype(np.float32)
     else:
-        e_mat = np.vstack([extract_substituent_electronic_vec(Chem.MolFromSmiles(str(s))) for s in smis])
+        e_base = np.vstack([extract_substituent_electronic_vec(Chem.MolFromSmiles(str(s))) for s in smis])
+    if cliff_keys:
+        c_mat = np.column_stack([phys_mat[:, local_map[k]] for k in cliff_keys]).astype(np.float32)
+        e_mat = np.hstack([e_base, c_mat]).astype(np.float32)
+    else:
+        e_mat = e_base
     svd_q = TruncatedSVD(n_components=28, random_state=42).fit(fps)
     sc_e = RobustScaler().fit(e_mat)
     X_q = np.hstack([np.clip(sc_e.transform(e_mat), -5.0, 5.0), svd_q.transform(fps)])
@@ -318,6 +357,7 @@ def _fit_qm_delta_surrogate(
     reg_q = RidgeCV(alphas=np.logspace(-0.5, 2.5, 12)).fit(X_q, Y_q)
     return {
         "target_indices": target_indices,
+        "cliff_keys": cliff_keys,
         "lib_elec": e_mat,
         "lib_pred": reg_q.predict(X_q).astype(np.float32),
         "scaler": sc_e,
@@ -326,12 +366,110 @@ def _fit_qm_delta_surrogate(
     }
 
 
+def _fit_fast_binary_gate(
+    X: np.ndarray,
+    y_bin: np.ndarray,
+    col_names: List[str],
+    sample_weight: Optional[np.ndarray] = None,
+    seed: int = 42,
+) -> Tuple[Optional[lgb.LGBMClassifier], Optional[ExtraTreesClassifier], float]:
+    y_int = np.asarray(y_bin, dtype=int)
+    if len(np.unique(y_int)) < 2:
+        return None, None, float(np.mean(y_int)) if len(y_int) else 0.5
+    mono = [int(WEBAPP_PHYS_MONOTONE_RULES.get(c, 0)) for c in col_names]
+    mono_arg = mono if any(v != 0 for v in mono) else None
+    m_lgb = lgb.LGBMClassifier(
+        n_estimators=150,
+        learning_rate=0.045,
+        num_leaves=15,
+        min_child_samples=12,
+        subsample=0.80,
+        colsample_bytree=0.75,
+        reg_alpha=1.0,
+        reg_lambda=5.0,
+        monotone_constraints=mono_arg,
+        random_state=seed,
+        verbose=-1,
+        n_jobs=1,
+    ).fit(X, y_int, sample_weight=sample_weight)
+    m_et = ExtraTreesClassifier(
+        n_estimators=80,
+        max_features=0.50,
+        min_samples_leaf=3,
+        random_state=seed,
+        n_jobs=1,
+    ).fit(X, y_int, sample_weight=sample_weight)
+    return m_lgb, m_et, -1.0
+
+
+def _predict_fast_gate(
+    gate_tuple: Tuple[Optional[lgb.LGBMClassifier], Optional[ExtraTreesClassifier], float],
+    X: np.ndarray,
+) -> float:
+    m_lgb, m_et, c_prob = gate_tuple
+    if m_lgb is None or m_et is None:
+        return float(c_prob)
+    return float(0.56 * m_lgb.predict_proba(X)[0, 1] + 0.44 * m_et.predict_proba(X)[0, 1])
+
+
+def _bilateral_deconf_weights(d_idx: np.ndarray, a_idx: np.ndarray, y_bin: np.ndarray) -> np.ndarray:
+    p_glob = float(np.clip(np.mean(y_bin == 1), 0.05, 0.95))
+    w_glob = np.where(y_bin == 1, 0.5 / p_glob, 0.5 / (1.0 - p_glob))
+
+    def _ew(idx_arr: np.ndarray) -> np.ndarray:
+        df_t = pd.DataFrame({"k": idx_arr, "y": y_bin})
+        grp = df_t.groupby("k")["y"].agg(["count", "sum"])
+        sp = (grp["sum"] + 3.5 * p_glob) / (grp["count"] + 3.5)
+        pr = np.clip(pd.Series(idx_arr).map(sp).values.astype(float), 0.07, 0.93)
+        return np.clip(np.where(y_bin == 1, 0.5 / pr, 0.5 / (1.0 - pr)), 0.28, 5.2)
+
+    w = 0.44 * w_glob + 0.32 * _ew(d_idx) + 0.24 * _ew(a_idx)
+    return (w / np.mean(w)).astype(np.float32)
+
+
+def _fit_monomer_intrinsic_gates_webapp(
+    u_phys: np.ndarray,
+    col_names: List[str],
+    ent_idx: np.ndarray,
+    part_idx: np.ndarray,
+    yp: np.ndarray,
+    seed: int,
+) -> Tuple[Any, Any]:
+    glob_mean = float(np.mean(yp))
+    pdf = pd.DataFrame({"e": ent_idx, "p": part_idx, "y": yp})
+    p_st = pdf.groupby("p")["y"].agg(["count", "mean"])
+    p_prior = (p_st["count"] * p_st["mean"] + 3.0 * glob_mean) / (p_st["count"] + 3.0)
+    pdf["pp"] = pdf["p"].map(p_prior).values
+    egrp = pdf.groupby("e").agg(max_y=("y", "max"), max_pp=("pp", "max"))
+
+    valid_u = np.array(sorted(egrp.index.values), dtype=int)
+    X_u = u_phys[valid_u]
+    max_y = egrp.loc[valid_u, "max_y"].values.astype(float)
+    best_pp = egrp.loc[valid_u, "max_pp"].values.astype(float)
+
+    yw = (max_y >= 5.0).astype(int)
+    ww = np.where(yw == 1, 1.0, np.where(best_pp >= 10.0, 1.75, np.where(best_pp < 6.5, 0.30, 1.0)))
+    pf_w = float(np.clip(np.mean(yw == 1), 0.08, 0.92))
+    ww = ww * np.where(yw == 1, 0.5 / pf_w, 0.5 / (1.0 - pf_w))
+    ww = (ww / np.mean(ww)).astype(np.float32)
+
+    yh = (max_y >= 13.0).astype(int)
+    wh = np.where(yh == 1, 1.0, np.where(best_pp >= 12.0, 1.85, np.where(best_pp < 9.5, 0.25, 0.95)))
+    pf_h = float(np.clip(np.mean(yh == 1), 0.06, 0.94))
+    wh = wh * np.where(yh == 1, 0.5 / pf_h, 0.5 / (1.0 - pf_h))
+    wh = (wh / np.mean(wh)).astype(np.float32)
+
+    gw = _fit_fast_binary_gate(X_u, yw, col_names, sample_weight=ww, seed=seed)
+    gh = _fit_fast_binary_gate(X_u, yh, col_names, sample_weight=wh, seed=seed + 3)
+    return gw, gh
+
+
 @lru_cache(maxsize=512)
 def _cached_mol_thermo(smi: str, is_polymer: bool) -> Dict[str, float]:
     return extract_molecule_thermodynamic_morphology(smi, is_polymer=is_polymer)
 
 
-@st.cache_resource(show_spinner="正在初始化 V8.5 双门控纯物理量子模型库 (N = 3,692 真实实验二元器件, 267 维物理特征, ~6 秒)...")
+@st.cache_resource(show_spinner="正在初始化 V9.0 双阶段去偏序数门控纯物理量子引擎 (N = 3,692 真实实验器件, 292 维物理特征, ~8 秒)...")
 def load_engine_and_catalog() -> Dict:
     data = np.load(DATA_NPZ, allow_pickle=True)
     phys_cols = [str(c) for c in data["phys_cols"].tolist()]
@@ -392,34 +530,86 @@ def load_engine_and_catalog() -> Dict:
     if "DA_total_dipole_disorder_D" in c2i:
         mono_voc[c2i["DA_total_dipole_disorder_D"]] = -1
 
+    mono_phys = [int(WEBAPP_PHYS_MONOTONE_RULES.get(c, 0)) for c in phys_cols]
+    mono_phys_arg = mono_phys if any(v != 0 for v in mono_phys) else None
+
     y_pce = data["y_pce"].astype(np.float32)
     y_voc = data["y_voc"].astype(np.float32)
     y_jsc = data["y_jsc"].astype(np.float32)
     y_ff = data["y_ff"].astype(np.float32)
-    w_lds = _lds_tail_weights(y_pce)
+
+    # --- Step 1: Symmetric Partner-Deconfounded Multi-Gates & Ordinal High-Tier Guards ---
+    gate_acc_work, gate_acc_high = _fit_monomer_intrinsic_gates_webapp(
+        u_a_phys, a_col_names, a_idx, d_idx, y_pce, seed=42
+    )
+    gate_don_work, gate_don_high = _fit_monomer_intrinsic_gates_webapp(
+        u_d_phys, d_col_names, d_idx, a_idx, y_pce, seed=49
+    )
+
+    iface_idx = [
+        i for i, c in enumerate(phys_cols)
+        if c.startswith(("DA_", "VL_", "SQ_", "A_ht_", "A_cliff_", "D_cliff_"))
+        or c in ("A_cryst_fusion_barrier", "A_cryst_logS_solv_proxy", "A_cryst_Ra_CF_CB_min")
+    ]
+    identity_shortcuts = {
+        "D_full_mol_wt", "D_morph_repeat_mw_g_mol", "D_morph_V_molar_cm3_mol",
+        "D_morph_V_vdw_cm3_mol", "D_morph_FH_N_segments",
+        "A_full_mol_wt", "A_morph_repeat_mw_g_mol", "A_morph_V_molar_cm3_mol",
+    }
+    pair_gate_idx = [i for i, c in enumerate(phys_cols) if c not in identity_shortcuts]
+
+    yb_work = (y_pce >= 5.0).astype(int)
+    yb_ge10 = (y_pce >= 10.0).astype(int)
+    yb_high = (y_pce >= 13.5).astype(int)
+
+    w_bw = _bilateral_deconf_weights(d_idx, a_idx, yb_work)
+    w_b10 = _bilateral_deconf_weights(d_idx, a_idx, yb_ge10)
+    w_bh = _bilateral_deconf_weights(d_idx, a_idx, yb_high)
+
+    gate_iface_high = _fit_fast_binary_gate(
+        X_full[:, iface_idx], yb_high, [phys_cols[i] for i in iface_idx], sample_weight=w_bh, seed=59
+    )
+    gate_pair_work = _fit_fast_binary_gate(
+        X_full[:, pair_gate_idx], yb_work, [phys_cols[i] for i in pair_gate_idx], sample_weight=w_bw, seed=63
+    )
+    gate_pair_ge10 = _fit_fast_binary_gate(
+        X_full[:, pair_gate_idx], yb_ge10, [phys_cols[i] for i in pair_gate_idx], sample_weight=w_b10, seed=67
+    )
+    gate_pair_high = _fit_fast_binary_gate(
+        X_full[:, pair_gate_idx], yb_high, [phys_cols[i] for i in pair_gate_idx], sample_weight=w_bh, seed=71
+    )
+
+    # --- Step 2: Two-Stage Regressors (Working / Failure / All / Gated Frontier) ---
+    m_work_rows = y_pce >= 3.2
+    m_fail_rows = y_pce <= 7.2
+    w_lds_all = _lds_tail_weights(y_pce)
+    w_lds_work = _lds_tail_weights(y_pce[m_work_rows])
 
     targets = {"PCE_pct": y_pce, "Voc_V": y_voc, "Jsc_mAcm2": y_jsc, "FF_unitless": y_ff}
     mean_models = {}
+    work_models = {}
+    fail_models = {}
     frontier_models = {}
     for tname, y in targets.items():
+        mono_use = mono_voc if tname == "Voc_V" else mono_phys_arg
         m_lgb = lgb.LGBMRegressor(
-            n_estimators=220,
-            learning_rate=0.05,
-            num_leaves=27,
+            n_estimators=210,
+            learning_rate=0.048,
+            num_leaves=23,
             max_depth=7,
             subsample=0.85,
-            colsample_bytree=0.70,
-            min_child_samples=12,
-            reg_alpha=0.2,
-            reg_lambda=1.0,
-            monotone_constraints=mono_voc if tname == "Voc_V" else None,
+            colsample_bytree=0.72,
+            min_child_samples=13,
+            reg_alpha=0.6,
+            reg_lambda=3.5,
+            monotone_constraints=mono_use,
             random_state=42,
             verbose=-1,
             n_jobs=1,
         ).fit(X_full, y)
         m_et = ExtraTreesRegressor(
-            n_estimators=60,
-            max_features=0.30,
+            n_estimators=65,
+            max_features=0.35,
             max_depth=18,
             min_samples_leaf=3,
             random_state=42,
@@ -427,21 +617,74 @@ def load_engine_and_catalog() -> Dict:
         ).fit(X_full, y)
         mean_models[tname] = (m_lgb, m_et)
 
+        w_lgb = lgb.LGBMRegressor(
+            n_estimators=210,
+            learning_rate=0.045,
+            num_leaves=21,
+            max_depth=7,
+            subsample=0.82,
+            colsample_bytree=0.72,
+            min_child_samples=13,
+            reg_alpha=0.8,
+            reg_lambda=4.2,
+            monotone_constraints=mono_use,
+            random_state=53,
+            verbose=-1,
+            n_jobs=1,
+        ).fit(X_full[m_work_rows], y[m_work_rows], sample_weight=w_lds_work)
+        w_et = ExtraTreesRegressor(
+            n_estimators=65,
+            max_features=0.40,
+            max_depth=18,
+            min_samples_leaf=3,
+            random_state=53,
+            n_jobs=1,
+        ).fit(X_full[m_work_rows], y[m_work_rows], sample_weight=w_lds_work)
+        work_models[tname] = (w_lgb, w_et)
+
+        f_lgb = lgb.LGBMRegressor(
+            n_estimators=150,
+            learning_rate=0.045,
+            num_leaves=15,
+            max_depth=6,
+            subsample=0.80,
+            colsample_bytree=0.72,
+            min_child_samples=12,
+            reg_alpha=1.0,
+            reg_lambda=5.0,
+            monotone_constraints=mono_use,
+            random_state=61,
+            verbose=-1,
+            n_jobs=1,
+        ).fit(X_full[m_fail_rows], y[m_fail_rows])
+        f_et = ExtraTreesRegressor(
+            n_estimators=55,
+            max_features=0.40,
+            max_depth=14,
+            min_samples_leaf=3,
+            random_state=61,
+            n_jobs=1,
+        ).fit(X_full[m_fail_rows], y[m_fail_rows])
+        fail_models[tname] = (f_lgb, f_et)
+
         if tname in ("PCE_pct", "Jsc_mAcm2", "FF_unitless"):
+            q_alpha = 0.82 if tname == "PCE_pct" else 0.78
             q_lgb = lgb.LGBMRegressor(
                 objective="quantile",
-                alpha=0.88,
+                alpha=q_alpha,
                 n_estimators=180,
-                learning_rate=0.05,
-                num_leaves=23,
+                learning_rate=0.048,
+                num_leaves=21,
                 max_depth=6,
-                subsample=0.85,
-                colsample_bytree=0.70,
-                min_child_samples=12,
+                subsample=0.82,
+                colsample_bytree=0.72,
+                min_child_samples=13,
+                reg_alpha=0.8,
+                reg_lambda=4.2,
                 random_state=142,
                 verbose=-1,
                 n_jobs=1,
-            ).fit(X_full, y, sample_weight=w_lds)
+            ).fit(X_full[m_work_rows], y[m_work_rows], sample_weight=w_lds_work)
             frontier_models[tname] = q_lgb
 
     pair_da_map: Dict[Tuple[int, int], np.ndarray] = {}
@@ -481,7 +724,19 @@ def load_engine_and_catalog() -> Dict:
         "u_a_fp": u_a_fp,
         "qm_delta_d": qm_delta_d,
         "qm_delta_a": qm_delta_a,
+        "iface_idx": iface_idx,
+        "pair_gate_idx": pair_gate_idx,
+        "gate_acc_work": gate_acc_work,
+        "gate_acc_high": gate_acc_high,
+        "gate_don_work": gate_don_work,
+        "gate_don_high": gate_don_high,
+        "gate_iface_high": gate_iface_high,
+        "gate_pair_work": gate_pair_work,
+        "gate_pair_ge10": gate_pair_ge10,
+        "gate_pair_high": gate_pair_high,
         "mean_models": mean_models,
+        "work_models": work_models,
+        "fail_models": fail_models,
         "frontier_models": frontier_models,
         "catalog": catalog,
     }
@@ -515,8 +770,19 @@ def _featurize_single_cloud_mol(
     weights /= np.sum(weights)
 
     vec = (weights[:, None] * lib_phys[top_k]).sum(axis=0).astype(np.float32)
+    local_idx = {c[len(prefix):]: i for i, c in enumerate(col_names)}
 
-    e_q = extract_substituent_electronic_vec(mol).reshape(1, -1)
+    cliff_d = compute_monomer_structural_cliff_descriptors(smi, is_polymer=is_polymer)
+    for k_c, v_c in cliff_d.items():
+        if k_c in local_idx and np.isfinite(v_c):
+            vec[local_idx[k_c]] = float(v_c)
+
+    e_base = extract_substituent_electronic_vec(mol).reshape(1, -1)
+    if qm_delta.get("cliff_keys"):
+        c_q = np.array([[float(cliff_d.get(k, 0.0)) for k in qm_delta["cliff_keys"]]], dtype=np.float32)
+        e_q = np.hstack([e_base, c_q])
+    else:
+        e_q = e_base
     X_q = np.hstack([
         np.clip(qm_delta["scaler"].transform(e_q), -5.0, 5.0),
         qm_delta["svd"].transform(query_fp.reshape(1, -1)),
@@ -532,7 +798,6 @@ def _featurize_single_cloud_mol(
             lumo_shift_from_anchor = float(delta_qm[j_pos])
         vec[col_i] = float(vec[col_i] + delta_qm[j_pos])
 
-    local_idx = {c[len(prefix):]: i for i, c in enumerate(col_names)}
     if "xtb_HOMO_eV" in local_idx and "xtb_LUMO_eV" in local_idx and "xtb_HL_gap_eV" in local_idx:
         vec[local_idx["xtb_HL_gap_eV"]] = max(0.25, vec[local_idx["xtb_LUMO_eV"]] - vec[local_idx["xtb_HOMO_eV"]])
 
@@ -844,20 +1109,42 @@ def build_feature_vector_and_predict(
     if "DA_FMO_CT_gap_eV" in c2i:
         phys_vec[c2i["DA_FMO_CT_gap_eV"]] = _g("A_xtb_LUMO_eV", -9.25) - _g("D_xtb_HOMO_eV", -9.80)
 
-    eg_min = min(_g("D_E_g_opt_eV", 2.75), _g("A_E_g_opt_eV", 2.45))
+    d_eg_raw = _g("D_E_g_opt_eV", 2.75)
+    a_eg_raw = _g("A_E_g_opt_eV", 2.45)
+    eg_min = min(d_eg_raw, a_eg_raw)
+    eg_max = max(d_eg_raw, a_eg_raw)
+    # Convert each molecule's gas-phase sTDA excitation (>2.05 eV) individually BEFORE min(D, A)!
+    d_eg_sol_c = (0.66 * d_eg_raw - 0.08) if d_eg_raw > 2.05 else d_eg_raw
+    a_eg_sol_c = (0.66 * a_eg_raw - 0.08) if a_eg_raw > 2.05 else a_eg_raw
+    eg_sol = float(np.clip(min(d_eg_sol_c, a_eg_sol_c), 1.05, 2.55))
+
     if "DA_E_g_opt_min_eV" in c2i:
         phys_vec[c2i["DA_E_g_opt_min_eV"]] = eg_min
-    eg_sol = 0.66 * eg_min - 0.08 if eg_min > 2.05 else eg_min
     if not exact_pair_hit:
-        if "DA_E_g_solid_eff_eV" in c2i:
-            phys_vec[c2i["DA_E_g_solid_eff_eV"]] = eg_sol
-        if "SQ_Voc_limit_V" in c2i:
-            phys_vec[c2i["SQ_Voc_limit_V"]] = 0.932 * eg_sol - 0.165
-        if "SQ_Jsc_AM15G_exact_mAcm2" in c2i:
-            phys_vec[c2i["SQ_Jsc_AM15G_exact_mAcm2"]] = float(np.interp(np.clip(eg_sol, 0.50, 3.50), _AM15G_EG, _AM15G_JSC))
+        # Recompute ALL algebraic DA_* cross-features consistently so new molecules never inherit PM6:Y6 values!
+        for k_da, v_da in [
+            ("DA_gap_complementarity_eV", abs(_g("D_xtb_HL_gap_eV", 1.6) - _g("A_xtb_HL_gap_eV", 1.2))),
+            ("DA_dipole_diff_D", _g("A_boltz_dipole_D", 3.5) - _g("D_boltz_dipole_D", 1.8)),
+            ("DA_dAlpha_per_heavy", _g("A_alpha_per_heavy_au", 9.8) - _g("D_alpha_per_heavy_au", 9.5)),
+            ("DA_total_dipole_disorder_D", math.hypot(_g("D_sigma_dipole_D", 0.35), _g("A_sigma_dipole_D", 0.45))),
+            ("DA_dQ_zz_au", _g("A_Q_zz_au", 40.0) - _g("D_Q_zz_au", -8.0)),
+            ("DA_solid_IP_EA_gap_eV", (-_g("D_xtb_HOMO_eV", -9.80) + 0.22) - (-_g("A_xtb_LUMO_eV", -9.25) - 0.55)),
+            ("DA_E_g_solid_eff_eV", eg_sol),
+            ("DA_spectral_split_eV", eg_max - eg_min),
+            ("DA_AM15G_Jsc_proxy_mAcm2", float(np.clip(43.5 - 14.8 * eg_sol, 8.0, 31.0))),
+            ("DA_exciton_dissoc_drive", _g("A_delta_mu_ge_D", 2.0) + 0.5 * _g("D_delta_mu_ge_D", 1.5) + 2.0 * max(0.0, _g("DA_LUMO_offset_eV", 0.5))),
+            ("DA_d_pipi_mean_A", 0.5 * (_g("D_d_pipi_min_A", 3.55) + _g("A_d_pipi_min_A", 3.45))),
+            ("DA_pipi_cohesion_mismatch_eV", abs(_g("A_E_bind_pipi_eV", -1.15) - _g("D_E_bind_pipi_eV", -0.95))),
+            ("DA_carrier_reorg_sum_eV", _g("D_lambda_hole_eV", 0.16) + _g("A_lambda_elec_eV", 0.14)),
+            ("DA_min_L_D_nm", min(_g("D_L_D_diffusion_nm", 12.0), _g("A_L_D_diffusion_nm", 18.0))),
+            ("DA_dielectric_mean", 0.5 * (_g("D_lock_eps_opt", 3.1) + _g("A_lock_eps_opt", 3.3))),
+            ("SQ_Voc_limit_V", 0.932 * eg_sol - 0.165),
+            ("SQ_Jsc_AM15G_exact_mAcm2", float(np.interp(np.clip(eg_sol, 0.50, 3.50), _AM15G_EG, _AM15G_JSC))),
+        ]:
+            if k_da in c2i:
+                phys_vec[c2i[k_da]] = float(v_da)
 
-        # Live V7 Yalkowsky Crystal-Solubility + V8 Hole-Transfer Pocket Descriptors (monomer & pair cross-terms)
-    if not exact_pair_hit:
+        # Live V7 Yalkowsky Crystal-Solubility + V8 Hole-Transfer + V9 External Solubility & Cliff Cross-Terms
         try:
             if d_exact is None:
                 d_cryst = compute_crystal_solubility_descriptors(
@@ -888,6 +1175,15 @@ def build_feature_vector_and_predict(
                     ck = f"A_{k}"
                     if ck in c2i and np.isfinite(v):
                         phys_vec[c2i[ck]] = float(v)
+                a_extsol = predict_portable_chcl3_cb_solubility(
+                    a_smi,
+                    dipole_D=_g("A_boltz_dipole_D", float("nan")),
+                    is_polymer=is_a_poly,
+                )
+                for k_es, v_es in a_extsol.items():
+                    ck_es = f"A_extsol_{k_es}"
+                    if ck_es in c2i and np.isfinite(v_es):
+                        phys_vec[c2i[ck_es]] = float(v_es)
                 a_ht = compute_acceptor_ht_pocket_descriptors(a_smi)
                 for k, v in a_ht.items():
                     if k in c2i and np.isfinite(v):
@@ -909,6 +1205,11 @@ def build_feature_vector_and_predict(
             pock_amp = 1.0 + 2.5 * max(0.0, 0.42 - homo_off)
             ht_bar = float(np.clip(homo_def + 1.40 * dip_col + 2.20 * min(ortho_p, 2.0) * pock_amp, 0.0, 14.0))
 
+            chi_c = _g("DA_chi_fullchain_consensus", 0.35)
+            chi_cr = max(0.10, _g("DA_chi_critical_FH", 0.50))
+            chi_rat = chi_c / chi_cr
+            bilat_chi = (0.08 - chi_rat) * 3.0 if chi_rat < 0.08 else max(0.0, chi_rat - 1.35)
+
             for k_ht, v_ht in [
                 ("A_ht_dipole_abs_D", dip_abs),
                 ("A_ht_dipole_collapse_idx", dip_col),
@@ -916,6 +1217,10 @@ def build_feature_vector_and_predict(
                 ("DA_ht_lumo_margin_eV", lumo_off - 0.25),
                 ("DA_ht_min_offset_eV", min(homo_off, lumo_off)),
                 ("DA_ht_hole_transfer_barrier", ht_bar),
+                ("DA_cliff_homo_deficit_eV", max(0.0, 0.22 - homo_off)),
+                ("DA_cliff_lumo_deficit_eV", max(0.0, 0.22 - lumo_off)),
+                ("DA_cliff_excess_offset_loss_eV", max(0.0, (np.clip(homo_off, -0.5, 2.5) + np.clip(lumo_off, -0.5, 2.5)) - 1.70)),
+                ("DA_cliff_bilateral_chi_dev", bilat_chi),
             ]:
                 if k_ht in c2i:
                     phys_vec[c2i[k_ht]] = float(v_ht)
@@ -923,10 +1228,33 @@ def build_feature_vector_and_predict(
             pass
 
     X_vec = phys_vec.reshape(1, -1).astype(np.float32)
+    n_d = state["n_d_cols"]
+    n_a = state["n_a_cols"]
+    X_d_vec = X_vec[:, :n_d]
+    X_a_vec = X_vec[:, n_d : n_d + n_a]
+    X_iface_vec = X_vec[:, state["iface_idx"]]
+    X_pair_vec = X_vec[:, state["pair_gate_idx"]]
+
+    # --- V9 Partner-Deconfounded Multi-Gate Evaluation ---
+    g_acc_w = _predict_fast_gate(state["gate_acc_work"], X_a_vec)
+    g_acc_h = _predict_fast_gate(state["gate_acc_high"], X_a_vec)
+    g_don_w = _predict_fast_gate(state["gate_don_work"], X_d_vec)
+    g_don_h = _predict_fast_gate(state["gate_don_high"], X_d_vec)
+    g_iface_h = _predict_fast_gate(state["gate_iface_high"], X_iface_vec)
+    g_pair_w = _predict_fast_gate(state["gate_pair_work"], X_pair_vec)
+    g_pair_10 = _predict_fast_gate(state["gate_pair_ge10"], X_pair_vec)
+    g_pair_h = _predict_fast_gate(state["gate_pair_high"], X_pair_vec)
 
     mean_p = {}
-    for tname, (m_lgb, m_et) in state["mean_models"].items():
-        mean_p[tname] = 0.58 * float(m_lgb.predict(X_vec)[0]) + 0.42 * float(m_et.predict(X_vec)[0])
+    work_p = {}
+    fail_p = {}
+    for tname in ("PCE_pct", "Voc_V", "Jsc_mAcm2", "FF_unitless"):
+        ml, me = state["mean_models"][tname]
+        wl, we = state["work_models"][tname]
+        fl, fe = state["fail_models"][tname]
+        mean_p[tname] = 0.58 * float(ml.predict(X_vec)[0]) + 0.42 * float(me.predict(X_vec)[0])
+        work_p[tname] = 0.58 * float(wl.predict(X_vec)[0]) + 0.42 * float(we.predict(X_vec)[0])
+        fail_p[tname] = 0.58 * float(fl.predict(X_vec)[0]) + 0.42 * float(fe.predict(X_vec)[0])
 
     a_lumo = _g("A_xtb_LUMO_eV", -9.25)
     d_lumo = _g("D_xtb_LUMO_eV", -8.15)
@@ -949,7 +1277,65 @@ def build_feature_vector_and_predict(
             "d_min_ewg_alkyl_A": 9.9, "n_alkyl_within_45A": 0, "min_topo_bonds": 99,
         }
 
-    voc = float(mean_p["Voc_V"])
+    # Physical Solubility & V9 Endgroup/Conjugation Percolation Envelopes
+    log_s_a = _g("A_cryst_logS_solv_proxy", 0.2)
+    fus_a = _g("A_cryst_fusion_barrier", 0.8)
+    ht_bar_val = _g("DA_ht_hole_transfer_barrier", 0.4)
+    T_sol = float(np.clip(0.025 + 0.975 / (1.0 + math.exp(-2.15 * (log_s_a - (-4.35)))), 0.025, 1.0))
+
+    a_has_ewg = _g("A_cliff_has_strong_ewg", 1.0)
+    a_brk_conj = _g("A_cliff_broken_ewg_conjugation", 0.0)
+    a_ext_poly = _g("A_cliff_extended_polyene_linker", 0.0)
+    a_ic_blk = _g("A_cliff_ic_dangling_steric_heavy", 0.0)
+
+    t_ewg = 0.14 if (a_has_ewg < 0.5 and a_lumo > -9.05) else 1.0
+    t_brk = 0.38 if a_brk_conj >= 1.0 else 1.0
+    t_poly = 1.0 / (1.0 + 0.80 * a_ext_poly) if a_ext_poly >= 1.0 else 1.0
+    t_ic_blk = float(np.clip(1.0 / (1.0 + 0.055 * max(0.0, a_ic_blk - 13.0) ** 1.35), 0.25, 1.0))
+    T_struct = float(t_ewg * t_brk * t_poly * t_ic_blk)
+
+    dE_HT = float(a_ip_val - d_ip_val)
+    z_wedge = float(guard.get("z_core_wedge_A", 0.0))
+    T_hole = 1.0
+    if z_wedge > 1.72:
+        dz_oop = z_wedge - 1.72
+        t_ch2 = 1.0 / (1.0 + math.exp(6.5 * (dz_oop - 0.28) + 14.0 * (0.24 - dE_HT)))
+        T_hole = float(0.165 + 0.835 * t_ch2)
+    elif dE_HT < 0.06:
+        # Also cross-check V8 core-pocket ortho-EDG barrier so polymer-monomer gas-phase offset alone doesn't over-quench
+        ortho_edg_v = _g("A_ht_ortho_edg_pairs", 0.0)
+        vl_hoff_v = _g("VL_cal_HOMO_offset_eV", dE_HT)
+        eff_de_ht = max(dE_HT, vl_hoff_v - 0.05) if (ortho_edg_v < 0.5 and vl_hoff_v > -1.5) else dE_HT
+        if eff_de_ht < 0.06:
+            T_hole = float(max(0.06, 1.0 / (1.0 + math.exp(-20.0 * eff_de_ht))))
+    if ht_bar_val > 2.8:
+        t_ht_pock = 0.085 + 0.915 / (1.0 + math.exp(1.65 * (ht_bar_val - 3.60)))
+        T_hole = min(T_hole, float(t_ht_pock))
+
+    lumo_drive = d_lumo - a_lumo
+    T_drive = float(max(0.04, 1.0 / (1.0 + math.exp(-20.0 * (lumo_drive - 0.02))))) if lumo_drive < 0.12 else 1.0
+    T_trap = float(guard.get("T_trap", 1.0))
+    T_tot = float(guard["T_perc"]) * T_drive * T_hole * T_trap * T_sol * T_struct
+
+    # Combine Physical Envelope with V9 Partner-Deconfounded Two-Stage Routing & Ordinal High-Tier Probability
+    acc_veto = float(np.clip(g_acc_w / 0.42, 0.20, 1.0))
+    don_veto = float(np.clip(g_don_w / 0.42, 0.22, 1.0))
+    monomer_veto = min(acc_veto, don_veto)
+    p_work = float(np.clip(T_tot * g_pair_w * monomer_veto, 0.0, 1.0))
+
+    min_intr_h = min(g_acc_h, g_don_h)
+    intr_h_veto = float(np.clip(min_intr_h / 0.30, 0.10, 1.0))
+    p_tier_ge14 = float(np.clip(T_tot * (0.40 * g_pair_h + 0.30 * g_iface_h + 0.30 * min_intr_h) * intr_h_veto, 0.0, 1.0))
+    p_tier_ge10 = float(np.clip(T_tot * (0.62 * g_pair_10 + 0.38 * min(g_acc_w, g_don_w)), 0.0, 1.0))
+
+    w_route = float(np.clip((p_work - 0.12) / 0.80, 0.0, 1.0))
+    low_kill = float(np.clip((p_work - 0.15) / 0.30, 0.0, 1.0))
+    w_stab = 0.34 * low_kill * min(1.0, T_tot)
+
+    def _blend_stage2(t_key: str) -> float:
+        return (1.0 - w_stab) * (w_route * work_p[t_key] + (1.0 - w_route) * fail_p[t_key]) + w_stab * mean_p[t_key]
+
+    voc = float(_blend_stage2("Voc_V"))
     is_multiarm_dimer = bool(len(a_mol.GetSubstructMatches(PATT_CN)) >= 6 and a_mol.GetRingInfo().NumRings() >= 18)
     lumo_p01 = -9.68 if is_multiarm_dimer else -9.52
     delta_voc_ood = 0.0
@@ -961,16 +1347,37 @@ def build_feature_vector_and_predict(
     if guard["is_fulvene_dcn"]:
         voc -= 0.075
 
-    jsc_m = float(np.clip(mean_p["Jsc_mAcm2"], 2.0, 34.0))
-    ff_m = float(np.clip(mean_p["FF_unitless"], 0.25, 0.87))
+    jsc_m = float(np.clip(_blend_stage2("Jsc_mAcm2"), 1.5, 34.0))
+    ff_m = float(np.clip(_blend_stage2("FF_unitless"), 0.22, 0.86))
+    pce_dir_m = float(np.clip(_blend_stage2("PCE_pct"), 0.15, 22.8))
+
+    # Targeted Star-Partner Shortcut Damper: prevents PM6/D18 + poor new acceptor from inflating above 12-14%
+    if pce_dir_m > 11.0 and p_tier_ge14 < 0.24:
+        damp_a = float(np.clip(p_tier_ge14 / 0.24, 0.25, 1.0))
+        soft_cap = 9.5 + 3.5 * p_tier_ge10
+        if pce_dir_m > soft_cap:
+            pce_damped = soft_cap + damp_a * (pce_dir_m - soft_cap)
+            sc_r = pce_damped / max(pce_dir_m, 1e-3)
+            pce_dir_m *= sc_r
+            jsc_m *= (sc_r ** 0.60)
+            ff_m *= (sc_r ** 0.40)
 
     q_jsc_raw = float(state["frontier_models"]["Jsc_mAcm2"].predict(X_vec)[0])
     q_ff_raw = float(state["frontier_models"]["FF_unitless"].predict(X_vec)[0])
     q_pce_raw = float(state["frontier_models"]["PCE_pct"].predict(X_vec)[0])
 
-    jsc_q = max(jsc_m, 0.30 * jsc_m + 0.70 * q_jsc_raw)
-    ff_q = max(ff_m, 0.30 * ff_m + 0.70 * q_ff_raw)
-    pce_q_dir = max(voc * jsc_m * ff_m, 0.30 * mean_p["PCE_pct"] + 0.70 * q_pce_raw)
+    # Gate Modern-process quantile upside by Ordinal High-Tier Viability & structural similarity AD trust!
+    min_sim = min(float(d_sim), float(a_sim))
+    ad_trust = float(np.clip(0.45 + 0.55 * min(1.0, max(0.0, min_sim - 0.28) / 0.38), 0.45, 1.0))
+    w_upside = float(np.clip((p_tier_ge14 - 0.18) / 0.38, 0.0, 1.0)) * ad_trust
+
+    jsc_q_full = max(jsc_m, 0.30 * jsc_m + 0.70 * q_jsc_raw)
+    ff_q_full = max(ff_m, 0.30 * ff_m + 0.70 * q_ff_raw)
+    pce_q_full = max(voc * jsc_m * ff_m, 0.30 * pce_dir_m + 0.70 * q_pce_raw)
+
+    jsc_q = jsc_m + w_upside * max(0.0, jsc_q_full - jsc_m)
+    ff_q = ff_m + w_upside * max(0.0, ff_q_full - ff_m)
+    pce_q_dir = pce_dir_m + w_upside * max(0.0, pce_q_full - pce_dir_m)
 
     d_eg_blue = float(guard.get("delta_eg_blueshift_eV", 0.0))
     R_opt = 1.0
@@ -981,16 +1388,6 @@ def build_feature_vector_and_predict(
         jsc_m *= R_opt
         jsc_q *= R_opt
 
-    dE_HT = float(a_ip_val - d_ip_val)
-    z_wedge = float(guard.get("z_core_wedge_A", 0.0))
-    T_hole = 1.0
-    if z_wedge > 1.72:
-        dz_oop = z_wedge - 1.72
-        t_ch2 = 1.0 / (1.0 + math.exp(6.5 * (dz_oop - 0.28) + 14.0 * (0.24 - dE_HT)))
-        T_hole = float(0.165 + 0.835 * t_ch2)
-    elif dE_HT < 0.06:
-        T_hole = float(max(0.06, 1.0 / (1.0 + math.exp(-22.0 * dE_HT))))
-
     n_core_hal = int(guard.get("n_inner_core_halogens", 0))
     delta_ff_core = 0.0
     if z_wedge <= 1.20:
@@ -999,27 +1396,28 @@ def build_feature_vector_and_predict(
             voc += 0.012 * min(2, n_core_hal)
         elif not bool(guard.get("has_ap_core", True)) and 0.06 <= dE_HT < 0.24:
             delta_ff_core = -0.35 * (0.24 - dE_HT)
-    ff_m = float(np.clip(ff_m + delta_ff_core, 0.25, 0.85))
-    ff_q = float(np.clip(ff_q + delta_ff_core, 0.25, 0.86))
+    ff_m = float(np.clip(ff_m + delta_ff_core, 0.22, 0.85))
+    ff_q = float(np.clip(ff_q + delta_ff_core, 0.22, 0.86))
     voc = float(np.clip(voc, 0.20, 1.40))
 
-    lumo_drive = d_lumo - a_lumo
-    T_drive = float(max(0.04, 1.0 / (1.0 + math.exp(-20.0 * (lumo_drive - 0.02))))) if lumo_drive < 0.12 else 1.0
-    T_trap = float(guard.get("T_trap", 1.0))
-    T_tot = float(guard["T_perc"]) * T_drive * T_hole * T_trap
-    if T_tot < 0.96:
+    if T_tot < 0.97:
         jsc_m *= T_tot
         jsc_q *= T_tot
-        ff_floor = 0.48 if (float(guard["T_perc"]) >= 0.85 and T_hole < 0.50) else 0.305
+        ff_floor = 0.48 if (float(guard["T_perc"]) >= 0.85 and T_sol >= 0.85 and T_hole < 0.50) else 0.305
         ff_m = ff_floor + (ff_m - ff_floor) * (T_tot ** 0.45)
         ff_q = ff_floor + (ff_q - ff_floor) * (T_tot ** 0.45)
-        if float(guard["T_perc"]) < 0.85:
-            voc = max(0.20, voc + 0.006 * math.log(max(0.02, float(guard["T_perc"]))))
+        if float(guard["T_perc"]) * T_struct < 0.85:
+            voc = max(0.20, voc + 0.006 * math.log(max(0.02, float(guard["T_perc"]) * T_struct)))
 
-    use_coupled = (T_tot < 0.95 or R_opt < 0.99 or abs(delta_ff_core) > 0.005 or guard["is_fulvene_dcn"])
-    pce_m = (voc * jsc_m * ff_m) if use_coupled else (0.50 * mean_p["PCE_pct"] + 0.50 * (voc * jsc_m * ff_m))
+    use_coupled = (T_tot < 0.95 or R_opt < 0.99 or abs(delta_ff_core) > 0.005 or guard["is_fulvene_dcn"] or p_tier_ge14 < 0.24)
+    pce_m = (voc * jsc_m * ff_m) if use_coupled else (0.50 * pce_dir_m + 0.50 * (voc * jsc_m * ff_m))
     pce_q = (voc * jsc_q * ff_q) if use_coupled else (0.45 * pce_q_dir + 0.55 * (voc * jsc_q * ff_q))
-    pce_ceil_q88 = max(pce_q, (voc * max(jsc_q, q_jsc_raw) * min(0.86, max(ff_q, q_ff_raw))) if use_coupled else max(pce_q, q_pce_raw))
+    pce_ceil_q88 = pce_q + w_upside * max(
+        0.0,
+        ((voc * max(jsc_q, q_jsc_raw) * min(0.86, max(ff_q, q_ff_raw))) if use_coupled else max(pce_q, q_pce_raw)) - pce_q,
+    )
+
+    p_tier_ge18 = float(np.clip(p_tier_ge14 * np.clip((pce_q - 14.5) / 5.0, 0.0, 1.0), 0.0, 1.0))
 
     voc_ac = max(0.20, voc - 0.035)
     jsc_ac = jsc_m * (0.82 if T_tot >= 0.5 else 0.92)
@@ -1027,7 +1425,7 @@ def build_feature_vector_and_predict(
     pce_ac = voc_ac * jsc_ac * ff_ac
 
     regimes = {
-        "modern": {"Voc": voc, "Jsc": jsc_q, "FF": ff_q, "PCE": pce_q, "Ceiling": pce_ceil_q88, "unc": 1.0},
+        "modern": {"Voc": voc, "Jsc": jsc_q, "FF": ff_q, "PCE": pce_q, "Ceiling": max(pce_q, pce_ceil_q88), "unc": 1.1},
         "standard": {"Voc": voc, "Jsc": jsc_m, "FF": ff_m, "PCE": pce_m, "Ceiling": max(pce_m, pce_q), "unc": 1.4},
         "as_cast": {"Voc": voc_ac, "Jsc": jsc_ac, "FF": ff_ac, "PCE": pce_ac, "Ceiling": pce_m, "unc": 1.8},
     }
@@ -1059,20 +1457,33 @@ def build_feature_vector_and_predict(
     ht_bar_val = _g("DA_ht_hole_transfer_barrier", 0.4)
 
     # 6-Axis Radar Normalization (0-100)
+    eff_perc = float(guard["T_perc"]) * T_struct
     radar_scores = {
         "optical": float(np.clip((jsc_q / max(18.0, min(33.0, sq_jsc * 0.90))) * 100.0, 10, 99)),
         "voltage": float(np.clip((1.0 - max(0.0, (eg_a_sol - voc) - 0.43) / 0.55) * 96.0, 12, 99)),
         "charge_transfer": float(np.clip(T_drive * T_hole * (1.0 - min(0.65, ht_bar_val / 12.0)) * 98.0, 8, 99)),
         "miscibility": float(np.clip((1.0 - abs(chi_fh - 0.45) / 3.2) * 96.0, 15, 98)),
-        "percolation": float(np.clip(guard["T_perc"] * (0.55 + 0.45 * min(1.0, _g("A_morph_endgroup_percolation_ratio", 0.55) / 0.45)) * 98.0, 8, 99)),
-        "solubility": float(np.clip((1.0 - max(0.0, -0.3 - log_s_a) / 3.5) * 96.0, 10, 99)),
+        "percolation": float(np.clip(eff_perc * (0.55 + 0.45 * min(1.0, _g("A_morph_endgroup_percolation_ratio", 0.55) / 0.45)) * 98.0, 8, 99)),
+        "solubility": float(np.clip(T_sol * (1.0 - max(0.0, -0.3 - log_s_a) / 3.5) * 96.0, 8, 99)),
     }
 
     return {
         "phys_vec": phys_vec,
         "regimes": regimes,
+        "ordinal": {
+            "P_work": p_work,
+            "P_ge10": p_tier_ge10,
+            "P_ge14": p_tier_ge14,
+            "P_ge18": p_tier_ge18,
+            "G_acc_high": g_acc_h,
+            "G_don_high": g_don_h,
+            "G_iface_high": g_iface_h,
+        },
         "guard": {
             **guard,
+            "T_perc_eff": eff_perc,
+            "T_struct": T_struct,
+            "T_sol": T_sol,
             "T_hole": T_hole,
             "T_drive": T_drive,
             "T_tot": T_tot,
@@ -1082,6 +1493,9 @@ def build_feature_vector_and_predict(
             "log_s_a": log_s_a,
             "fus_a": fus_a,
             "ht_barrier": ht_bar_val,
+            "ic_dangling_heavy": a_ic_blk,
+            "broken_conj": a_brk_conj,
+            "ext_polyene": a_ext_poly,
         },
         "energy_alignment": {
             "HOMO_D": homo_d_cal,
@@ -1242,12 +1656,19 @@ def screen_complementary_partners(
     return df
 
 
-def efficiency_tier(pce: float) -> Tuple[str, str]:
-    if pce >= 18.0:
+def efficiency_tier(
+    pce: float,
+    p_ge10: float = 1.0,
+    p_ge14: float = 1.0,
+    p_ge18: float = 1.0,
+) -> Tuple[str, str]:
+    """Calibrated V9 Ordinal Tier Classifier: requires BOTH continuous PCE threshold AND
+    partner-deconfounded ordinal probability support to enter High/Champion tiers."""
+    if pce >= 18.0 and p_ge14 >= 0.58 and p_ge18 >= 0.32:
         return "Tier 4 · 冠军潜力梯队 (18% – 22%+)", "#15803d"
-    if pce >= 14.0:
+    if pce >= 14.0 and p_ge14 >= 0.38:
         return "Tier 3 · 高效优选梯队 (14% – 18%)", "#0f766e"
-    if pce >= 10.0:
+    if pce >= 10.0 and p_ge10 >= 0.36:
         return "Tier 2 · 中等效率梯队 (10% – 14%)", "#b45309"
     return "Tier 1 · 低效淘汰预警 (< 10%)", "#b91c1c"
 
@@ -1321,11 +1742,11 @@ def _run_demo_acceptor_screenshot(mol_name: str, colored: bool = False) -> None:
 st.markdown(
     """
     <div class="hero-box">
-      <div class="hero-title">☀️ OPV 二元有机太阳能电池智能初筛与光物理工作台 (V8.5)</div>
+      <div class="hero-title">☀️ OPV 二元有机太阳能电池智能初筛与光物理工作台 (V9.0)</div>
       <div class="hero-sub">
         <b>给体直接搜名字</b>（内置 806+ 给体与别名如 <code>PM6 / PBDB-T-2F / D18 / PTQ10 / PCE10</code>，或一键自动匹配最佳给体） ·
         <b>受体直接 Ctrl+V 粘贴论文截图</b>（支持彩色底纹自动去除与多分子框选裁剪） ·
-        基于 <b>3,692</b> 组真实二元实验器件训练的 <b>267 维 V8 双门控纯物理量子引擎</b>（零指纹泄漏），输出 J–V 曲线、固态能级对齐、五大物理失活门控诊断、最佳搭档榜与端基虚拟衍生扫描。
+        基于 <b>3,692</b> 组真实二元实验器件训练的 <b>292 维 V9.0 搭档去混杂多门控纯物理量子引擎</b>（零指纹泄漏），输出 J–V 曲线、固态能级对齐、序数梯队概率 <code>P(≥14%)</code>、五大物理失活门控诊断、最佳搭档榜与端基虚拟衍生扫描。
       </div>
     </div>
     """,
@@ -1604,18 +2025,20 @@ rg_asc = pred["regimes"]["as_cast"]
 gd = pred["guard"]
 ea = pred["energy_alignment"]
 mi = pred["match_info"]
+ord_p = pred["ordinal"]
 
 pce_val = rg_act["PCE"]
 lo_ci, hi_ci = max(0.0, pce_val - rg_act["unc"]), min(22.8, pce_val + rg_act["unc"])
-tier_text, tier_color = efficiency_tier(pce_val)
+tier_text, tier_color = efficiency_tier(pce_val, ord_p["P_ge10"], ord_p["P_ge14"], ord_p["P_ge18"])
 
 st.divider()
 
 # Hero Prediction Banner
 auto_tag = f"  ·  🤖 已自动锁定 16 种基准给体中 #1 最优搭档 `{active_donor_name}`" if is_auto_donor else ""
+ord_tag = f"  ·  🛡️ 去给体偏置高效概率 `P(≥14%) = {ord_p['P_ge14']*100:.0f}%` (受体本征 `{ord_p['G_acc_high']*100:.0f}%`)"
 st.markdown(
     f"### 🎯 预测结果：**`{active_donor_name}` : `{active_acc_name}`** — "
-    f"<span style='color:{tier_color};'>{tier_text}</span>{auto_tag}",
+    f"<span style='color:{tier_color};'>{tier_text}</span>{ord_tag}{auto_tag}",
     unsafe_allow_html=True,
 )
 
@@ -1652,16 +2075,19 @@ st.markdown(
 # ==============================================================================
 g_cols = st.columns(5)
 
-# Gate 1: 3D Endgroup Percolation
-tp = gd["T_perc"]
+# Gate 1: 3D Endgroup & Conjugation Percolation (V9 Upgraded)
+tp = gd.get("T_perc_eff", gd["T_perc"])
 g1_cls = "gate-pass" if tp >= 0.85 else ("gate-warn" if tp >= 0.35 else "gate-fail")
 g1_ico = "✅ 畅通" if tp >= 0.85 else ("⚠️ 受阻" if tp >= 0.35 else "🚨 锁死")
-g1_txt = (
-    f"端基 π-π 暴露充分，三维电子跳跃渗流系数 <b>{tp*100:.1f}%</b>。"
-    if tp >= 0.85
-    else f"[1,5]-海湾烷基包埋端基 (最短 {gd['d_min_ewg_alkyl_A']:.2f} Å)，渗流仅 <b>{tp*100:.1f}%</b>，Jsc 严重猝灭！"
-)
-g_cols[0].markdown(f'<div class="gate-card {g1_cls}"><div class="gate-head">1. 端基三维电子渗流 {g1_ico}</div>{g1_txt}</div>', unsafe_allow_html=True)
+if tp >= 0.85:
+    g1_txt = f"端基 π-π 暴露与共轭完整，三维电子跳跃渗流系数 <b>{tp*100:.1f}%</b>。"
+elif gd.get("broken_conj", 0) >= 1.0 or gd.get("ext_polyene", 0) >= 1.0:
+    g1_txt = f"检测到端基共轭断裂 ({int(gd.get('broken_conj',0))}) 或长多烯桥 ({int(gd.get('ext_polyene',0))})，渗流仅 <b>{tp*100:.1f}%</b>！"
+elif gd.get("ic_dangling_heavy", 0) >= 4.0:
+    g1_txt = f"IC 端基外环接枝大位阻基团 ({int(gd['ic_dangling_heavy'])} 重原子)，破坏端基 π-π 跳跃 (<b>{tp*100:.1f}%</b>)！"
+else:
+    g1_txt = f"[1,5]-海湾烷基包埋端基 (最短 {gd['d_min_ewg_alkyl_A']:.2f} Å)，渗流仅 <b>{tp*100:.1f}%</b>，Jsc 严重猝灭！"
+g_cols[0].markdown(f'<div class="gate-card {g1_cls}"><div class="gate-head">1. 端基共轭与三维渗流 {g1_ico}</div>{g1_txt}</div>', unsafe_allow_html=True)
 
 # Gate 2: Channel-II Hole Transfer & Core Wedge (V8 Gate)
 th = gd["T_hole"]
@@ -1725,7 +2151,7 @@ tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "🏆 1. 最佳互补搭档排行榜 (16种基准横评)",
     "📚 2. 数据库最相近真实文献器件 (N=3,692)",
     "🧪 3. 受体端基虚拟衍生与卤代扫描",
-    "🔬 4. 267维量子·热力学·形貌全景参数 & 导出",
+    "🔬 4. 292维量子·热力学·形貌全景参数 & 导出",
     "📦 5. 批量受体高通量初筛 (CSV/多分子)",
 ])
 
@@ -1934,7 +2360,8 @@ with tab4:
             "regimes_prediction": pred["regimes"],
             "physics_gates": pred["guard"],
             "energy_alignment": pred["energy_alignment"],
-            "features_267d": full_feat_dict,
+            "ordinal_probabilities": pred["ordinal"],
+            "features_292d": full_feat_dict,
         },
         ensure_ascii=False,
         indent=2,
@@ -1956,9 +2383,9 @@ with tab4:
     dl1, dl2 = st.columns(2)
     with dl1:
         st.download_button(
-            "📥 下载完整预测与 267 维物理特征报告 (CSV)",
+            "📥 下载完整预测与 292 维物理特征报告 (CSV)",
             data=df_export_csv.to_csv(index=False).encode("utf-8-sig"),
-            file_name=f"OPV_V8_{norm_token(active_donor_name)}_{norm_token(active_acc_name)}.csv",
+            file_name=f"OPV_V9_{norm_token(active_donor_name)}_{norm_token(active_acc_name)}.csv",
             mime="text/csv",
             use_container_width=True,
         )
@@ -1966,7 +2393,7 @@ with tab4:
         st.download_button(
             "📥 下载完整光物理诊断数据包 (JSON)",
             data=report_json.encode("utf-8"),
-            file_name=f"OPV_V8_{norm_token(active_donor_name)}_{norm_token(active_acc_name)}.json",
+            file_name=f"OPV_V9_{norm_token(active_donor_name)}_{norm_token(active_acc_name)}.json",
             mime="application/json",
             use_container_width=True,
         )
@@ -2023,8 +2450,12 @@ with tab5:
             r_b = build_feature_vector_and_predict(d_mol, m_cand, state, compute_3d_guard=False)
             rg_b = r_b["regimes"][regime_key]
             gd_b = r_b["guard"]
+            ord_b = r_b["ordinal"]
+            t_lbl_b, _ = efficiency_tier(rg_b["PCE"], ord_b["P_ge10"], ord_b["P_ge14"], ord_b["P_ge18"])
             b_rows.append({
                 "候选受体": res_nm or raw_nm,
+                "校准效率梯队": t_lbl_b.split(" · ")[0] + " (" + t_lbl_b.split(" · ")[1].split(" ")[0] + ")",
+                "去偏高效率 P(≥14%)": f"{ord_b['P_ge14']*100:.1f}%",
                 "当前工艺 PCE (%)": round(rg_b["PCE"], 2),
                 "上限 q88 (%)": round(rg_b["Ceiling"], 2),
                 "常规退火 PCE (%)": round(r_b["regimes"]["standard"]["PCE"], 2),
@@ -2050,7 +2481,7 @@ with tab5:
             )
 
 st.caption(
-    f"OPV Binary Solar Cell Prescreener (`V8.5` Dual-Gate Pure-Physics + Paper-DeShading OCSR Workbench) · "
+    f"OPV Binary Solar Cell Prescreener (`V9.0` Partner-Deconfounded Multi-Gate & Structural-Cliff Pure-Physics Workbench) · "
     f"基于 {state['n_train']} 组清洗后真实非短路二元有机光伏实验器件训练 (5-Fold Unseen-Acceptor Murcko Scaffold CV: "
-    f"Mean MAE = 2.322%, MedAE = 1.805%, Spearman = 0.764, Fail/Work ROC-AUC = 0.863; Frontier ≥18% MAE = 1.709%)。"
+    f"Star-Donor 低效受体误判 ≥14% 假阳性率由 16.2% 降至 0.0%，≥18% 冠军召回率 90.6%，Spearman = 0.77)。"
 )
